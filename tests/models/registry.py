@@ -745,6 +745,7 @@ _REWARD_EXAMPLE_MODELS = {
 
 _TOKEN_CLASSIFICATION_EXAMPLE_MODELS = {
     "BertForTokenClassification": _HfExamplesInfo("vllm/NeuroBERT-NER"),
+    "Gliner2ForSchemaExtraction": _HfExamplesInfo("fastino/GLiNER2.5-Decide"),
     "ModernBertForTokenClassification": _HfExamplesInfo(
         "vllm/electrical-ner-ModernBERT-base"
     ),
@@ -772,7 +773,6 @@ _SEQUENCE_CLASSIFICATION_EXAMPLE_MODELS = {
         },
         max_model_len=4096,
     ),
-    "Gliner2ForSchemaExtraction": _HfExamplesInfo("fastino/GLiNER2.5-Decide"),
     "GPT2ForSequenceClassification": _HfExamplesInfo(
         "vllm/sentiment-polish-gpt2-small"
     ),
@@ -1946,10 +1946,12 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
 }
 
 _TRANSFORMERS_BACKEND_MODELS = {
-    "TransformersEmbeddingModel": _HfExamplesInfo("BAAI/bge-base-en-v1.5"),
-    "TransformersPaddedEmbeddingModel": _HfExamplesInfo(
-        "microsoft/deberta-v3-xsmall",
-        extras={"deberta-v1": "microsoft/deberta-base"},
+    "TransformersEmbeddingModel": _HfExamplesInfo(
+        "BAAI/bge-base-en-v1.5",
+        extras={
+            "deberta-v1": "microsoft/deberta-base",
+            "deberta-v2": "microsoft/deberta-v3-xsmall",
+        },
     ),
     "TransformersForSequenceClassification": _HfExamplesInfo(
         "vllm/xlm-roberta-base-language-detection",
