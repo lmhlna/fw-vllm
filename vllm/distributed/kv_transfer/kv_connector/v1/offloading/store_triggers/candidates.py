@@ -246,6 +246,36 @@ def _reachable_store_block_mask(
     )
 
 
+def hit_end_stride_in_chunks(
+    config: SchedulerOffloadConfig, group_config: GroupOffloadConfig
+) -> int:
+    """Spacing, in chunks, of the boundaries where a stored window can end.
+
+    With `retention_interval=0` the store keeps a sliding-window group's window
+    only where it ends at a multiple of `alignment_tokens`. Returns 1 when a
+    window may end at any chunk, as for recurrent states, which are also stored
+    at hand-off.
+    """
+    alignment_tokens = config.alignment_tokens
+    if (
+        config.retention_interval != 0
+        or alignment_tokens is None
+        or alignment_tokens % group_config.tokens_per_chunk != 0
+        or not issubclass(group_config.manager_cls, SlidingWindowManager)
+        or _reachable_store_block_mask(
+            config=config,
+            group_config=group_config,
+            start_chunk_idx=0,
+            end_chunk_idx=1,
+            final_segment_end_chunk_idx=None,
+            reachable_boundaries=(),
+        )
+        is None
+    ):
+        return 1
+    return alignment_tokens // group_config.tokens_per_chunk
+
+
 def final_swa_tail_start_chunk(
     config: SchedulerOffloadConfig,
     req_status: RequestOffloadState,

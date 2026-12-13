@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import random
 import weakref
 from collections.abc import Callable, Iterable
 from dataclasses import FrozenInstanceError, replace
@@ -75,6 +76,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
     OnComputeStoreHandler,
     OnHandoffStoreHandler,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
+    hit_end_stride_in_chunks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.on_compute import (  # noqa: E501
     _MAX_DRAIN_DECLINES,
@@ -5114,6 +5118,95 @@ def test_sliding_window_unaligned_initial_run(middle, expected):
         )
         == expected
     )
+
+
+@pytest.mark.parametrize("window", [1, 2, 3, 8])
+@pytest.mark.parametrize("start_chunk_idx", [0, 3, 8])
+def test_sliding_window_stride_matches_full_scan(window: int, start_chunk_idx: int):
+    """With windows stored only at multiples of the stride, the strided scan
+    finds what the full scan finds and looks up no other chunk."""
+    stride, num_chunks = 8, 45
+    rng = random.Random(0)
+    keys = to_keys(range(start_chunk_idx, num_chunks))
+    first_run = set(range(num_chunks - window, num_chunks))
+    reachable = first_run | {
+        end - i
+        for end in range(stride, num_chunks + 1, stride)
+        for i in range(1, window + 1)
+    }
+    for _ in range(50):
+        ends = [e for e in range(stride, num_chunks, stride) if rng.random() < 0.4]
+        stored = {end - i for end in ends for i in range(1, window + 1)}
+        evicted = {chunk for chunk in stored if rng.random() < 0.1}
+        hits = {chunk: LookupResult.HIT for chunk in stored - evicted}
+
+        def scan(hit_end_stride: int, hits=hits):
+            sched = _make_scheduler_with_lookup(hits)
+            end = sched._sliding_window_lookup(
+                keys,
+                window,
+                _EMPTY_REQ_CTX,
+                probe=scheduler_module._LookupProbe(),
+                start_chunk_idx=start_chunk_idx,
+                hit_end_stride=hit_end_stride,
+            )
+            calls = _as_mock(sched.manager.lookup).call_args_list
+            return end, {
+                int(get_offload_block_hash(call.args[0]).decode()) for call in calls
+            }
+
+        full_end, _ = scan(1)
+        end, looked_up = scan(stride)
+        assert end == full_end
+        assert looked_up <= reachable
+
+
+@pytest.mark.parametrize(
+    ("retention_interval", "expected"), [(0, (1, 9)), (36, (1, 1)), (None, (1, 1))]
+)
+def test_hit_end_stride_follows_the_store_mask(retention_interval, expected):
+    """Only retention 0 limits stored windows to the full-attention boundaries."""
+    scheduler = _make_final_swa_tail_scheduler()
+    config = scheduler.config._replace(retention_interval=retention_interval)
+    assert (
+        tuple(hit_end_stride_in_chunks(config, g) for g in config.kv_group_configs)
+        == expected
+    )
+
+
+def test_sliding_window_remote_lookup_asks_only_for_reachable_chunks():
+    """A remote tier answers RETRY until its peer replies, so the first scan
+    reaches the start of the prompt; it must skip chunks that are never stored."""
+    config = create_vllm_config(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 24},
+    )
+    config.cache_config.prefix_cache_retention_interval = 0
+    attention = dict(num_kv_heads=1, head_size=1, dtype=torch.float32)
+    kv_config = KVCacheConfig(
+        num_blocks=20,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["full"], AttentionSpec(block_size=32, **attention)),
+            make_kv_cache_group(
+                ["window"],
+                sliding_window_layer(block_size=4, sliding_window=8, **attention),
+            ),
+        ],
+    )
+    spec = MockOffloadingSpec(build_offloading_config(config, kv_config))
+    scheduler = OffloadingConnectorScheduler(spec, config, kv_config)
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.RETRY
+    request = create_request(num_tokens=32 * 10 + 1, block_size=4)
+    scheduler.on_new_request(request)
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+
+    looked_up = {c.args[0] for c in _as_mock(scheduler.manager.lookup).call_args_list}
+    num_full_chunks = num_windows = 10
+    chunks_per_window = 2
+    assert len(looked_up) == num_full_chunks + num_windows * chunks_per_window
 
 
 class TestMaximalPrefixLookup:
