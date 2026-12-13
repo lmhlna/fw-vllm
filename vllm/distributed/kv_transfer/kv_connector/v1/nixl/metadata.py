@@ -110,6 +110,9 @@ class NixlAgentMetadata:
     region_names: list[str] | None = None
     hisparse_pd: bool = False
     hisparse_host: bool = False
+    hisparse_gdp_geometry: dict[str, tuple[int, int, int, int, int, str, str]] = field(
+        default_factory=dict
+    )
     region_block_sizes: list[int] = field(default_factory=list)
     region_pages_per_block: list[int] = field(default_factory=list)
     region_page_strides: list[int] = field(default_factory=list)
@@ -241,7 +244,24 @@ def compute_nixl_compatibility_hash(
         from vllm.config.kv_transfer import hisparse_pd_enabled
 
         if hisparse_pd_enabled(vllm_config.kv_transfer_config):
-            factors["hisparse_pd"] = 3
+            factors["hisparse_pd"] = 4
+            config = model_config.hf_text_config
+            factors["hisparse_gdp"] = tuple(
+                getattr(config, name, None)
+                for name in (
+                    "gdp_num_groups",
+                    "gdp_num_heads",
+                    "gdp_key_head_dim",
+                    "gdp_head_dim",
+                    "gdp_num_householder",
+                    "gdp_conv_kernel",
+                )
+            ) + (
+                str(model_config.dtype).removeprefix("torch.")
+                if cache_config.mamba_cache_dtype == "auto"
+                else str(cache_config.mamba_cache_dtype),
+                "float32",
+            )
     # Push mode registers the decoder's blocks at the cut it mirrors before the
     # prefiller computes, so both must agree on the Mamba checkpoint backoff
     # (pull mode follows the prefiller's count). Off, the hash is unchanged.

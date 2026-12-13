@@ -2,14 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Transfer HiSparse host pages and device state over NIXL."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from hashlib import blake2b
 from typing import TYPE_CHECKING, Any
 
 import msgspec
 import numpy as np
 import torch
 
-from vllm.distributed.kv_transfer.kv_connector.utils import EngineTransferInfo
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    EngineTransferInfo,
+    TransferTopology,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
     NixlHandshakePayload,
@@ -23,6 +27,7 @@ from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
@@ -60,7 +65,7 @@ def validate_config(config: "VllmConfig") -> None:
         config.model_config.dtype != torch.bfloat16
         or config.cache_config.cache_dtype
         not in ("auto", "bfloat16", "fp8", "fp8_e4m3", "nvfp4")
-        or parallel.tensor_parallel_size not in (2, 4)
+        or parallel.tensor_parallel_size not in (1, 2, 4, 8)
         or parallel.pipeline_parallel_size != 1
         or parallel.prefill_context_parallel_size != 1
         or parallel.decode_context_parallel_size != 1
@@ -73,7 +78,8 @@ def validate_config(config: "VllmConfig") -> None:
     ):
         raise ValueError(
             "hisparse_pd requires BF16 model dtype with BF16, E4M3 or NVFP4 KV, "
-            "equal TP2 or TP4/PP1/PCP1/DCP1, mp, direct CUDA pull buffers, "
+            "divisible TP1, TP2, TP4 or TP8/PP1/PCP1/DCP1, mp, "
+            "direct CUDA pull buffers, "
             "HiSparse on exactly one endpoint and native offload off"
         )
 
@@ -187,7 +193,7 @@ def describe_regions(
     caches: dict[str, torch.Tensor],
     core_row_bytes: int,
 ) -> list[Region]:
-    """Describe 64-token attention pages and indivisible GDP state parts."""
+    """Describe attention pages and head-contiguous GDP state runs."""
     regions = []
     core = indexer = gdp = 0
     for name in sorted(config.transfer_group_index_by_layer):
@@ -219,10 +225,27 @@ def describe_regions(
             split = derive_mamba_conv_split(spec)
             if len(split.local_conv_offsets) != 3:
                 raise ValueError("hisparse_pd requires three GDP conv projections")
-            parts = [
-                (f"{name}#conv{i}", offset, size)
-                for i, (offset, size) in enumerate(split.local_conv_offsets)
-            ]
+            heads, value_dim, key_dim = spec.shapes[1]
+            v, k, q = split.local_proj_dims
+            steps, remainder = divmod(k, q)
+            if (
+                remainder
+                or steps <= 0
+                or q != heads * key_dim
+                or v != steps * heads * value_dim
+            ):
+                raise ValueError(
+                    "hisparse_pd requires GDP conv dims that split evenly by head "
+                    "and update step"
+                )
+            parts = []
+            for i, (offset, size) in enumerate(split.local_conv_offsets):
+                runs = steps if i < 2 else 1
+                size //= runs
+                parts.extend(
+                    (f"{name}#conv{i}.{step}", offset + step * size, size)
+                    for step in range(runs)
+                )
             conv, ssm = split.ssm_sizes
             parts.append((f"{name}#ssm", conv, ssm))
             ratio = 1
@@ -360,6 +383,314 @@ class ShardedDlist:
             start = int(end)
 
 
+def plan_transfer(
+    local: NixlAgentMetadata,
+    metadata: NixlAgentMetadata,
+    specs: dict[str, KVCacheSpec],
+    topology: TransferTopology,
+    rank: int,
+    tp_size: int,
+    cache_dtype: str,
+    memory_type: str = "VRAM",
+    dcp_size: int = 1,
+    pp_rank: int = 0,
+    pp_size: int = 1,
+) -> tuple[NixlAgentMetadata, NixlAgentMetadata]:
+    """Validate a peer and pair byte runs directly at their final head offsets."""
+    assert local.region_names is not None
+
+    def require_admission(field, local_value, remote_value, valid, expected=None):
+        if not valid:
+            detail = f", expected={expected!r}" if expected is not None else ""
+            raise ValueError(
+                f"hisparse_pd admission mismatch for {field}: "
+                f"local={local_value!r}, remote={remote_value!r}{detail}"
+            )
+
+    require_admission(
+        "hisparse_pd",
+        local.hisparse_pd,
+        metadata.hisparse_pd,
+        local.hisparse_pd and metadata.hisparse_pd,
+        True,
+    )
+    require_admission(
+        "hisparse_host",
+        local.hisparse_host,
+        metadata.hisparse_host,
+        local.hisparse_host != metadata.hisparse_host,
+        "exactly one endpoint is HiSparse",
+    )
+    if local.hisparse_host:
+        require_admission(
+            "cache_dtype (remote is not advertised)",
+            cache_dtype,
+            "not advertised",
+            cache_dtype == "nvfp4",
+            "nvfp4",
+        )
+        require_admission(
+            "kv_cache_layout",
+            local.kv_cache_layout,
+            metadata.kv_cache_layout,
+            local.kv_cache_layout in ("BLHNC", "BLNHC")
+            and metadata.kv_cache_layout in ("LBHNC", "BLHNC", "BLNHC"),
+            "local='BLHNC' or 'BLNHC', remote='LBHNC', 'BLHNC' or 'BLNHC'",
+        )
+    require_admission(
+        "tp_size",
+        topology.tp_size,
+        tp_size,
+        tp_size > 0
+        and (tp_size % topology.tp_size == 0 or topology.tp_size % tp_size == 0),
+        topology.tp_size,
+    )
+    require_admission(
+        "rank",
+        topology.tp_rank,
+        rank,
+        rank in topology.handshake_target_ranks(tp_size),
+        "overlapping rank",
+    )
+    require_admission("dcp_size", 1, dcp_size, dcp_size == 1, 1)
+    require_admission(
+        "remote_dcp_size", 1, metadata.dcp_size, metadata.dcp_size == 1, 1
+    )
+    require_admission(
+        "remote_pcp_size", 1, metadata.pcp_size, metadata.pcp_size == 1, 1
+    )
+    require_admission("pp_size", 1, pp_size, pp_size == 1, 1)
+    require_admission("pp_rank", 0, pp_rank, pp_rank == 0, 0)
+    require_admission(
+        "block_size",
+        PAGE,
+        metadata.block_size,
+        metadata.block_size == PAGE,
+        PAGE,
+    )
+    require_admission(
+        "physical_blocks_per_group",
+        local.physical_blocks_per_group,
+        metadata.physical_blocks_per_group,
+        bool(metadata.physical_blocks_per_group),
+        "non-empty",
+    )
+    require_admission(
+        "region_names",
+        local.region_names,
+        metadata.region_names,
+        metadata.region_names == local.region_names,
+        local.region_names,
+    )
+    fields = (
+        metadata.block_lens,
+        metadata.kv_caches_base_addr,
+        metadata.block_strides,
+        metadata.region_num_blocks,
+        metadata.region_group_ids,
+        metadata.region_mem_types,
+        metadata.region_members,
+        metadata.region_block_sizes,
+        metadata.region_pages_per_block,
+        metadata.region_page_strides,
+        metadata.region_token_sizes,
+        metadata.region_kernel_elements,
+        metadata.region_kernel_strides,
+    )
+    if any(
+        values is None or len(values) != len(local.region_names) for values in fields
+    ):
+        raise ValueError("hisparse_pd peer region metadata is incomplete")
+    assert metadata.region_names is not None
+    assert metadata.region_num_blocks is not None
+    assert metadata.region_group_ids is not None
+    assert metadata.region_mem_types is not None
+    region_names = metadata.region_names
+
+    def require(i, field, valid, expected):
+        if not valid:
+            raise ValueError(
+                "hisparse_pd peer has unsupported region geometry: "
+                f"region {i} ({region_names[i]}), {field}: "
+                f"remote={getattr(metadata, field)[i]!r}, "
+                f"local={getattr(local, field)[i]!r}, expected={expected}"
+            )
+
+    for i, name in enumerate(metadata.region_names):
+        width, ratio, count = (
+            metadata.region_block_sizes[i],
+            metadata.region_pages_per_block[i],
+            metadata.region_num_blocks[i],
+        )
+        page_stride, length, stride = (
+            metadata.region_page_strides[i],
+            metadata.block_lens[i],
+            metadata.block_strides[i],
+        )
+        spec = specs[name.split("#", 1)[0]]
+        state = isinstance(spec, MambaSpec)
+        token_size = metadata.region_token_sizes[i]
+        elements = metadata.region_kernel_elements[i]
+        kernel_stride = metadata.region_kernel_strides[i]
+        host_core = not state and not isinstance(spec, MLAAttentionSpec)
+        packed = name.endswith("#packed")
+
+        require(
+            i,
+            "block_lens",
+            length * tp_size == local.block_lens[i] * topology.tp_size
+            if state
+            else length == local.block_lens[i],
+            "equal global GDP geometry" if state else local.block_lens[i],
+        )
+        require(
+            i,
+            "region_block_sizes",
+            width > 0 and width % PAGE == 0,
+            f"positive multiple of {PAGE}",
+        )
+        require(i, "region_token_sizes", token_size == PAGE, PAGE)
+        expected_ratio = 1 if state else width // token_size
+        require(i, "region_pages_per_block", ratio == expected_ratio, expected_ratio)
+        require(
+            i,
+            "region_kernel_elements",
+            elements > 0 and ratio % elements == 0,
+            f"positive divisor of {ratio}",
+        )
+        require(
+            i,
+            "region_num_blocks",
+            count > 0 and count % ratio == 0,
+            f"positive multiple of {ratio}",
+        )
+        page_bytes = token_size * 288 if packed else length
+        require(
+            i,
+            "block_lens" if packed else "region_page_strides",
+            length == page_bytes if packed else page_stride >= length,
+            page_bytes if packed else f">= {length}",
+        )
+        if packed:
+            require(
+                i,
+                "region_page_strides",
+                page_stride >= page_bytes,
+                f">= {page_bytes}",
+            )
+            require(
+                i,
+                "region_kernel_strides",
+                kernel_stride >= page_bytes,
+                f">= {page_bytes}",
+            )
+            block_span = (ratio - 1) * page_stride + length
+        else:
+            kernel_span = (elements - 1) * page_stride + length
+            require(
+                i,
+                "region_kernel_strides",
+                kernel_stride >= kernel_span,
+                f">= {kernel_span}",
+            )
+            block_span = (ratio // elements - 1) * kernel_stride + kernel_span
+        require(i, "block_strides", stride >= block_span, f">= {block_span}")
+        require(i, "kv_caches_base_addr", metadata.kv_caches_base_addr[i] > 0, "> 0")
+        require(i, "region_group_ids", metadata.region_group_ids[i] >= 0, ">= 0")
+        memory = "DRAM" if host_core and metadata.hisparse_host else memory_type
+        require(i, "region_mem_types", metadata.region_mem_types[i] == memory, memory)
+        require(
+            i,
+            "region_members",
+            metadata.region_members[i] == local.region_members[i],
+            local.region_members[i],
+        )
+    if local.hisparse_gdp_geometry != metadata.hisparse_gdp_geometry:
+        raise ValueError("hisparse_pd GDP geometry mismatch")
+    ratio = topology.tp_ratio(tp_size)
+    paired = []
+    for endpoint, is_local in ((local, True), (metadata, False)):
+        bases, lengths = list(endpoint.kv_caches_base_addr), list(endpoint.block_lens)
+        for i, name in enumerate(local.region_names):
+            spec = specs[name.split("#", 1)[0]]
+            if not isinstance(spec, MambaSpec):
+                continue
+            if spec.shapes[1][0] * topology.tp_size % tp_size:
+                raise ValueError("hisparse_pd GDP heads must divide TP")
+            pieces = max(-ratio if is_local else ratio, 1)
+            part = (rank if is_local else topology.tp_rank) % pieces
+            length, remainder = divmod(lengths[i], pieces)
+            if remainder:
+                raise ValueError("hisparse_pd GDP run does not divide TP")
+            bases[i] += part * length
+            lengths[i] = length
+        paired.append(replace(endpoint, kv_caches_base_addr=bases, block_lens=lengths))
+    return paired[0], paired[1]
+
+
+def transfer_descriptors(metadata):
+    """Build transfer descriptors from NIXL agent metadata."""
+    from .base_worker import NixlBaseConnectorWorker
+
+    rows = []
+    for (
+        base,
+        length,
+        stride,
+        count,
+        ratio,
+        page_stride,
+        memory,
+        elements,
+        kernel_stride,
+    ) in zip(
+        metadata.kv_caches_base_addr,
+        metadata.block_lens,
+        metadata.block_strides,
+        metadata.region_num_blocks,
+        metadata.region_pages_per_block,
+        metadata.region_page_strides,
+        metadata.region_mem_types,
+        metadata.region_kernel_elements,
+        metadata.region_kernel_strides,
+        strict=True,
+    ):
+        capacity = count // ratio
+        device = 0 if memory == "DRAM" else metadata.device_id
+        if page_stride == length and elements == ratio:
+            data = NixlBaseConnectorWorker._block_strided_descs(
+                base, length, length, stride, capacity, ratio, device
+            )
+        else:
+            kernels = ratio // elements
+            data = np.empty((capacity * kernels, 5), dtype=np.uint64)
+            index = np.arange(capacity * kernels, dtype=np.uint64)
+            data[:, 0] = (
+                base + index // kernels * stride + index % kernels * kernel_stride
+            )
+            data[:, 1:] = [length, device, page_stride, elements]
+        rows.append(data)
+    all_rows = np.concatenate(rows)
+    memories = np.asarray(metadata.region_mem_types)
+    ends = np.cumsum(metadata.region_num_blocks, dtype=np.int64)
+    offsets = np.empty(len(rows), dtype=np.int64)
+    totals: dict[str, int] = {}
+    start = 0
+    for i, (memory, end) in enumerate(zip(memories, ends)):
+        offsets[i] = totals.get(memory, 0) - start
+        totals[memory] = totals.get(memory, 0) + int(end) - start
+        start = int(end)
+    is_dram = RegionLookup(ends, memories == "DRAM")
+    positions = RegionLookup(ends, offsets, relative=True)
+    split = {
+        memory: np.concatenate(
+            [row for row, kind in zip(rows, memories) if kind == memory]
+        )
+        for memory in totals
+    }
+    return all_rows, is_dram, positions, split
+
+
 class HiSparsePD:
     """Register and pair source layers without changing their allocation."""
 
@@ -369,10 +700,12 @@ class HiSparsePD:
             raise ValueError("hisparse_pd requires pull mode")
         self.worker = worker
         self.local: NixlAgentMetadata
-        self.remote: dict[str, NixlAgentMetadata] = {}
+        self.remote: dict[str, dict[int, NixlAgentMetadata]] = {}
         self.remote_descriptors: dict[
             str, dict[int, tuple[int | None, RegionLookup, RegionLookup]]
         ] = {}
+        self._local_desc_keys = {}
+        self._shared_local_descs = {}
         worker.block_size = PAGE
         worker.num_blocks = worker.kv_cache_config.num_blocks
         worker._logical_num_blocks = worker.num_blocks
@@ -409,6 +742,52 @@ class HiSparsePD:
         else:
             self.worker.nixl_wrapper.release_dlist_handle(handle)
 
+    def _acquire_local_descs(self, rows, is_dram, positions):
+        key = tuple(
+            (
+                memory,
+                data.shape,
+                data.dtype.str,
+                blake2b(data, digest_size=16).digest(),
+            )
+            for memory, data in sorted(rows.items())
+        )
+        if key in self._shared_local_descs:
+            descs, refs = self._shared_local_descs[key]
+            self._shared_local_descs[key] = descs, refs + 1
+            return key, descs
+
+        handles = {}
+        try:
+            for memory, data in rows.items():
+                handles[memory] = self.prepare_dlist("NIXL_INIT_AGENT", data, memory)
+        except Exception:
+            for handle in handles.values():
+                self.release_dlist(handle)
+            raise
+
+        from .base_worker import _LocalDescs
+
+        descs = _LocalDescs(
+            handles[self.worker.nixl_memory_type],
+            {},
+            handles.get("DRAM"),
+            is_dram,
+            positions,
+        )
+        self._shared_local_descs[key] = descs, 1
+        return key, descs
+
+    def _release_local_descs(self, key):
+        descs, refs = self._shared_local_descs[key]
+        if refs > 1:
+            self._shared_local_descs[key] = descs, refs - 1
+            return
+        self._shared_local_descs.pop(key)
+        for handle in (descs.handle, descs.dram_handle):
+            if handle is not None:
+                self.release_dlist(handle)
+
     def prepped_reads(self, local_handle, local_ids, remote_handle, remote_ids):
         def parts(handle, ids):
             if isinstance(handle, ShardedDlist):
@@ -426,66 +805,6 @@ class HiSparsePD:
                         remote,
                         (remote_ids[mask] - remote_start).astype(np.int32),
                     )
-
-    def descriptors(self, metadata):
-        worker = self.worker
-        rows = []
-        for (
-            base,
-            length,
-            stride,
-            count,
-            ratio,
-            page_stride,
-            memory,
-            elements,
-            kernel_stride,
-        ) in zip(
-            metadata.kv_caches_base_addr,
-            metadata.block_lens,
-            metadata.block_strides,
-            metadata.region_num_blocks,
-            metadata.region_pages_per_block,
-            metadata.region_page_strides,
-            metadata.region_mem_types,
-            metadata.region_kernel_elements,
-            metadata.region_kernel_strides,
-            strict=True,
-        ):
-            capacity = count // ratio
-            device = 0 if memory == "DRAM" else metadata.device_id
-            if page_stride == length and elements == ratio:
-                data = worker._block_strided_descs(
-                    base, length, length, stride, capacity, ratio, device
-                )
-            else:
-                kernels = ratio // elements
-                data = np.empty((capacity * kernels, 5), dtype=np.uint64)
-                index = np.arange(capacity * kernels, dtype=np.uint64)
-                data[:, 0] = (
-                    base + index // kernels * stride + index % kernels * kernel_stride
-                )
-                data[:, 1:] = [length, device, page_stride, elements]
-            rows.append(data)
-        all_rows = np.concatenate(rows)
-        memories = np.asarray(metadata.region_mem_types)
-        ends = np.cumsum(metadata.region_num_blocks, dtype=np.int64)
-        offsets = np.empty(len(rows), dtype=np.int64)
-        totals: dict[str, int] = {}
-        start = 0
-        for i, (memory, end) in enumerate(zip(memories, ends)):
-            offsets[i] = totals.get(memory, 0) - start
-            totals[memory] = totals.get(memory, 0) + int(end) - start
-            start = int(end)
-        is_dram = RegionLookup(ends, memories == "DRAM")
-        positions = RegionLookup(ends, offsets, relative=True)
-        split = {
-            memory: np.concatenate(
-                [row for row, kind in zip(rows, memories) if kind == memory]
-            )
-            for memory in totals
-        }
-        return all_rows, is_dram, positions, split
 
     def register(self, caches, compatibility_hash):
         worker = self.worker
@@ -548,6 +867,20 @@ class HiSparsePD:
             region_members=[[r.layer] for r in regions],
             layer_group_ids=worker.kv_cache_config.transfer_group_index_by_layer,
             hisparse_pd=True,
+            hisparse_gdp_geometry={
+                name: (
+                    spec.shapes[1][0] * worker.world_size,
+                    spec.shapes[1][1],
+                    spec.shapes[1][2],
+                    derive_mamba_conv_split(spec).local_proj_dims[1]
+                    // derive_mamba_conv_split(spec).local_proj_dims[2],
+                    derive_mamba_conv_split(spec).conv_rows + 1,
+                    str(spec.dtypes[0]),
+                    str(spec.dtypes[1]),
+                )
+                for name, spec in worker._layer_specs.items()
+                if isinstance(spec, MambaSpec)
+            },
             hisparse_host=any(r.memory == "DRAM" for r in regions),
             region_block_sizes=[r.block_size for r in regions],
             region_pages_per_block=[r.pages_per_block for r in regions],
@@ -558,25 +891,14 @@ class HiSparsePD:
             ],
             region_kernel_strides=[r.kernel_stride or r.block_stride for r in regions],
         )
-        all_rows, is_dram, positions, split = self.descriptors(metadata)
-        handles = {}
-        for memory, data in split.items():
+        all_rows, is_dram, _, split = transfer_descriptors(metadata)
+        for memory in split:
             registration = [
                 value for (*_, kind), value in registrations.items() if kind == memory
             ]
             descs = worker.nixl_wrapper.get_reg_descs(registration, memory)
             worker.nixl_wrapper.register_memory(descs, backends=worker.nixl_backends)
             worker._registered_descs.append(descs)
-            handles[memory] = self.prepare_dlist("NIXL_INIT_AGENT", data, memory)
-        from .base_worker import _LocalDescs
-
-        worker._local_desc_lists[("hisparse_pd",)] = _LocalDescs(
-            handles[worker.nixl_memory_type],
-            {},
-            handles.get("DRAM"),
-            is_dram,
-            positions,
-        )
         worker._mixed_mem_types = bool(is_dram.any())
         from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
 
@@ -616,226 +938,53 @@ class HiSparsePD:
         assert local.region_names is not None
         assert local.region_group_ids is not None
 
-        def require_admission(field, local_value, remote_value, valid, expected=None):
-            if not valid:
-                detail = f", expected={expected!r}" if expected is not None else ""
-                raise ValueError(
-                    f"hisparse_pd admission mismatch for {field}: "
-                    f"local={local_value!r}, remote={remote_value!r}{detail}"
-                )
-
-        require_admission(
-            "hisparse_pd",
-            local.hisparse_pd,
-            metadata.hisparse_pd,
-            local.hisparse_pd and metadata.hisparse_pd,
-            True,
-        )
-        require_admission(
-            "hisparse_host",
-            local.hisparse_host,
-            metadata.hisparse_host,
-            local.hisparse_host != metadata.hisparse_host,
-            "exactly one endpoint is HiSparse",
-        )
-        if local.hisparse_host:
-            require_admission(
-                "cache_dtype (remote is not advertised)",
-                worker.vllm_config.cache_config.cache_dtype,
-                "not advertised",
-                worker.vllm_config.cache_config.cache_dtype == "nvfp4",
-                "nvfp4",
-            )
-            require_admission(
-                "kv_cache_layout",
-                local.kv_cache_layout,
-                metadata.kv_cache_layout,
-                local.kv_cache_layout in ("BLHNC", "BLNHC")
-                and metadata.kv_cache_layout in ("LBHNC", "BLHNC", "BLNHC"),
-                "local='BLHNC' or 'BLNHC', remote='LBHNC', 'BLHNC' or 'BLNHC'",
-            )
-        require_admission(
-            "tp_size",
-            worker.world_size,
+        paired_local, paired_remote = plan_transfer(
+            local,
+            metadata,
+            worker._layer_specs,
+            worker.transfer_topo,
+            rank,
             tp_size,
-            tp_size == worker.world_size,
-            worker.world_size,
+            worker.vllm_config.cache_config.cache_dtype,
+            worker.nixl_memory_type,
+            dcp_size,
+            pp_rank,
+            pp_size,
         )
-        require_admission(
-            "rank", worker.tp_rank, rank, rank == worker.tp_rank, worker.tp_rank
-        )
-        require_admission("dcp_size", 1, dcp_size, dcp_size == 1, 1)
-        require_admission(
-            "remote_dcp_size", 1, metadata.dcp_size, metadata.dcp_size == 1, 1
-        )
-        require_admission(
-            "remote_pcp_size", 1, metadata.pcp_size, metadata.pcp_size == 1, 1
-        )
-        require_admission("pp_size", 1, pp_size, pp_size == 1, 1)
-        require_admission("pp_rank", 0, pp_rank, pp_rank == 0, 0)
-        require_admission(
-            "block_size",
-            worker.block_size,
-            metadata.block_size,
-            metadata.block_size == worker.block_size,
-            worker.block_size,
-        )
-        require_admission(
-            "physical_blocks_per_group",
-            worker._physical_blocks_per_group,
-            metadata.physical_blocks_per_group,
-            bool(metadata.physical_blocks_per_group),
-            "non-empty",
-        )
-        require_admission(
-            "region_names",
-            local.region_names,
-            metadata.region_names,
-            metadata.region_names == local.region_names,
-            local.region_names,
-        )
-        fields = (
-            metadata.block_lens,
-            metadata.kv_caches_base_addr,
-            metadata.block_strides,
-            metadata.region_num_blocks,
-            metadata.region_group_ids,
-            metadata.region_mem_types,
-            metadata.region_members,
-            metadata.region_block_sizes,
-            metadata.region_pages_per_block,
-            metadata.region_page_strides,
-            metadata.region_token_sizes,
-            metadata.region_kernel_elements,
-            metadata.region_kernel_strides,
-        )
-        if any(
-            values is None or len(values) != len(local.region_names)
-            for values in fields
-        ):
-            raise ValueError("hisparse_pd peer region metadata is incomplete")
-
-        def require(i, field, valid, expected):
-            if not valid:
-                raise ValueError(
-                    "hisparse_pd peer has unsupported region geometry: "
-                    f"region {i} ({metadata.region_names[i]}), {field}: "
-                    f"remote={getattr(metadata, field)[i]!r}, "
-                    f"local={getattr(local, field)[i]!r}, expected={expected}"
-                )
-
-        for i, name in enumerate(metadata.region_names):
-            width, ratio, count = (
-                metadata.region_block_sizes[i],
-                metadata.region_pages_per_block[i],
-                metadata.region_num_blocks[i],
-            )
-            page_stride, length, stride = (
-                metadata.region_page_strides[i],
-                metadata.block_lens[i],
-                metadata.block_strides[i],
-            )
-            spec = worker._layer_specs[name.split("#", 1)[0]]
-            state = isinstance(spec, MambaSpec)
-            token_size = metadata.region_token_sizes[i]
-            elements = metadata.region_kernel_elements[i]
-            kernel_stride = metadata.region_kernel_strides[i]
-            host_core = not state and not isinstance(spec, MLAAttentionSpec)
-            packed = name.endswith("#packed")
-
-            require(i, "block_lens", length == local.block_lens[i], local.block_lens[i])
-            require(
-                i,
-                "region_block_sizes",
-                width > 0 and width % PAGE == 0,
-                f"positive multiple of {PAGE}",
-            )
-            require(i, "region_token_sizes", token_size == PAGE, PAGE)
-            expected_ratio = 1 if state else width // token_size
-            require(
-                i, "region_pages_per_block", ratio == expected_ratio, expected_ratio
-            )
-            require(
-                i,
-                "region_kernel_elements",
-                elements > 0 and ratio % elements == 0,
-                f"positive divisor of {ratio}",
-            )
-            require(
-                i,
-                "region_num_blocks",
-                count > 0 and count % ratio == 0,
-                f"positive multiple of {ratio}",
-            )
-            page_bytes = token_size * 288 if packed else length
-            require(
-                i,
-                "block_lens" if packed else "region_page_strides",
-                length == page_bytes if packed else page_stride >= length,
-                page_bytes if packed else f">= {length}",
-            )
-            if packed:
-                require(
-                    i,
-                    "region_page_strides",
-                    page_stride >= page_bytes,
-                    f">= {page_bytes}",
-                )
-                require(
-                    i,
-                    "region_kernel_strides",
-                    kernel_stride >= page_bytes,
-                    f">= {page_bytes}",
-                )
-                block_span = (ratio - 1) * page_stride + length
-            else:
-                kernel_span = (elements - 1) * page_stride + length
-                require(
-                    i,
-                    "region_kernel_strides",
-                    kernel_stride >= kernel_span,
-                    f">= {kernel_span}",
-                )
-                block_span = (ratio // elements - 1) * kernel_stride + kernel_span
-            require(i, "block_strides", stride >= block_span, f">= {block_span}")
-            require(
-                i, "kv_caches_base_addr", metadata.kv_caches_base_addr[i] > 0, "> 0"
-            )
-            require(i, "region_group_ids", metadata.region_group_ids[i] >= 0, ">= 0")
-            memory = (
-                "DRAM"
-                if host_core and metadata.hisparse_host
-                else worker.nixl_memory_type
-            )
-            require(
-                i, "region_mem_types", metadata.region_mem_types[i] == memory, memory
-            )
-            require(
-                i,
-                "region_members",
-                metadata.region_members[i] == local.region_members[i],
-                local.region_members[i],
-            )
         if (0, rank) in worker._remote_agents.get(metadata.engine_id, {}):
-            if self.remote[metadata.engine_id] != metadata:
+            if self.remote[metadata.engine_id][rank] != metadata:
                 raise ValueError("hisparse_pd peer changed a live registration")
             return worker._remote_agents[metadata.engine_id][0, rank]
+        for peer in self.remote.get(metadata.engine_id, {}).values():
+            if metadata.region_group_ids != peer.region_group_ids:
+                raise ValueError("hisparse_pd peer ranks disagree on cache groups")
         pairs = [(i, i, group) for i, group in enumerate(local.region_group_ids)]
         remote_groups = list(range(len(worker._group_spec_types)))
         for i, group in enumerate(local.region_group_ids):
             remote_groups[group] = metadata.region_group_ids[i]
-        worker.remote_group_ids[metadata.engine_id] = remote_groups
-        agent = worker.nixl_wrapper.add_remote_agent(metadata.agent_metadata)
-        _, is_dram, positions, rows = self.descriptors(metadata)
+        _, is_dram, positions, rows = transfer_descriptors(paired_remote)
+        _, local_dram, local_positions, local_rows = transfer_descriptors(paired_local)
         handles = {}
+        agent = worker.nixl_wrapper.add_remote_agent(metadata.agent_metadata)
+        local_key = None
         try:
             for memory, data in rows.items():
                 handles[memory] = self.prepare_dlist(agent, data, memory)
+            local_key, local_descs = self._acquire_local_descs(
+                local_rows, local_dram, local_positions
+            )
         except Exception:
             for handle in handles.values():
                 self.release_dlist(handle)
+            if local_key is not None:
+                self._release_local_descs(local_key)
             worker.nixl_wrapper.remove_remote_agent(agent)
             raise
+
+        worker._local_desc_lists[("hisparse_pd", metadata.engine_id, rank)] = (
+            local_descs
+        )
+        self._local_desc_keys[(metadata.engine_id, rank)] = local_key
         stage = worker._add_remote_stage(metadata, pairs, 0, 1)
         stage.xfer_side_handles[rank] = handles[worker.nixl_memory_type]
         self.remote_descriptors.setdefault(metadata.engine_id, {})[rank] = (
@@ -854,26 +1003,69 @@ class HiSparsePD:
             ),
         )
         worker.dst_num_blocks[metadata.engine_id] = metadata.num_blocks
-        self.remote[metadata.engine_id] = metadata
+        worker.remote_group_ids[metadata.engine_id] = remote_groups
+        self.remote.setdefault(metadata.engine_id, {})[rank] = metadata
+        with worker._handshake_lock:
+            future = worker._handshake_futures.get(metadata.engine_id)
+        if future is not None:
+
+            def rollback(future):
+                if future.exception() is None:
+                    return
+                engine = metadata.engine_id
+                descs = worker._local_desc_lists.pop(
+                    ("hisparse_pd", engine, rank), None
+                )
+                if descs is not None:
+                    self._release_local_descs(self._local_desc_keys.pop((engine, rank)))
+                for handle in handles.values():
+                    self.release_dlist(handle)
+                worker.nixl_wrapper.remove_remote_agent(agent)
+                stage.xfer_side_handles.pop(rank, None)
+                self.remote_descriptors[engine].pop(rank)
+                self.remote[engine].pop(rank)
+                if not self.remote[engine]:
+                    self.remote.pop(engine)
+                    self.remote_descriptors.pop(engine)
+                    worker._remote_stages.pop(engine, None)
+                    worker.remote_group_ids.pop(engine, None)
+                    worker.dst_num_blocks.pop(engine, None)
+                    worker.transfer_topo.unregister_remote_engine(engine)
+
+            future.add_done_callback(rollback)
         return agent
 
     def remove_remote(self, engine):
         for handle, _, _ in self.remote_descriptors.pop(engine, {}).values():
             if handle is not None:
                 self.release_dlist(handle)
-        self.remote.pop(engine, None)
+        for rank in self.remote.pop(engine, {}):
+            descs = self.worker._local_desc_lists.pop(
+                ("hisparse_pd", engine, rank), None
+            )
+            if descs is not None:
+                self._release_local_descs(self._local_desc_keys.pop((engine, rank)))
 
     def read(self, request_id, meta):
+        worker = self.worker
+        ranks = worker.transfer_topo.handshake_target_ranks(meta.tp_size)
+        readers = worker.transfer_topo.dcp_consumer_count(meta.tp_size, 1)
+        for rank in ranks:
+            self.read_rank(request_id, meta, rank, ranks[0], readers)
+            if request_id in worker._recv_failures:
+                break
+
+    def read_rank(self, request_id, meta, rank, replica_rank, readers):
         worker, local, remote_req = self.worker, self.local, meta.remote
+        engine = remote_req.engine_id
+        remote = self.remote[engine][rank]
         assert local.region_names is not None
         assert local.region_group_ids is not None
         assert local.region_num_blocks is not None
-        remote = self.remote[remote_req.engine_id]
         assert remote.region_group_ids is not None
         assert remote.region_num_blocks is not None
-        engine, rank = remote_req.engine_id, worker.tp_rank
         agent = worker._remote_agents[engine][0, rank]
-        notification = f"{remote_req.request_id}:1".encode()
+        notification = f"{remote_req.request_id}:{readers}".encode()
         if not any(meta.local_block_ids):
             stage = worker._single_remote_stage(engine)
             worker._read_blocks(
@@ -883,7 +1075,7 @@ class HiSparsePD:
                 engine,
                 request_id,
                 remote_req.request_id,
-                1,
+                readers,
                 meta.awaiting_kvs,
                 stage,
             )
@@ -896,6 +1088,13 @@ class HiSparsePD:
             remote_ids: list[int] = []
             local_offset = remote_offset = 0
             for i, name in enumerate(local.region_names):
+                state = isinstance(
+                    worker._layer_specs[name.split("#", 1)[0]], MambaSpec
+                )
+                if not state and rank != replica_rank:
+                    local_offset += local.region_num_blocks[i]
+                    remote_offset += remote.region_num_blocks[i]
+                    continue
                 local_group, remote_group = (
                     local.region_group_ids[i],
                     remote.region_group_ids[i],
@@ -940,7 +1139,7 @@ class HiSparsePD:
             dram_handle, is_dram, positions = self.remote_descriptors[engine][rank]
             worker._read_blocks_mixed(
                 request_id=request_id,
-                local_descs=worker._local_desc_lists[("hisparse_pd",)],
+                local_descs=worker._local_desc_lists[("hisparse_pd", engine, rank)],
                 remote_xfer_side_handle=worker._single_remote_stage(
                     engine
                 ).xfer_side_handles[rank],
