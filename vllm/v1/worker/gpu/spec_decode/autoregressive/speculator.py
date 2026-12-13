@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import abstractmethod
+from functools import partial
 from typing import Any
 
 import torch
@@ -153,7 +154,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             else self._decode
         )
         self.decode_cudagraph_manager.capture(
-            decode_fn,
+            partial(decode_fn, num_speculative_steps=self.num_speculative_steps),
             self.model_state,
             self.input_buffers,
             self.block_tables,
