@@ -2783,13 +2783,14 @@ class MooncakeConnectorWorker:
                 else MooncakeXferResponseStatus.FINISH
             )
             ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
+            cancelled_reqs: list[ReqId] = []
             try:
                 for task in done:
                     d_req_id, send_meta = task.result()
                     del pending_reqs[d_req_id]
                     # Do we still in reqs_need_send (not expired or cancelled)?
                     if (
-                        send_meta.transfer_id in self.reqs_need_send
+                        self.reqs_need_send.get(send_meta.transfer_id) is send_meta
                         and not send_meta.cancelled
                     ):
                         # Mark it sending to avoid expiration.
@@ -2799,6 +2800,11 @@ class MooncakeConnectorWorker:
                             self.resolve_need_send(
                                 send_meta, remote_tp_ranks, meta.remote_pp_size
                             )
+                    elif send_meta.cancelled:
+                        cancelled_reqs.append(d_req_id)
+                        logger.warning(
+                            "Request %s cancelled before sending on P side.", d_req_id
+                        )
                     else:
                         # Otherwise (expired, very unlikely), just forget it.
                         logger.warning(
@@ -2817,6 +2823,12 @@ class MooncakeConnectorWorker:
                     local_regions,
                     remote_regions,
                 )
+                if cancelled_reqs:
+                    err_reqs = [*cancelled_reqs, *err_reqs]
+                    cancel_msg = "Request cancelled on P side."
+                    err_msg = (
+                        cancel_msg if err_msg is None else f"{cancel_msg}; {err_msg}"
+                    )
                 err_req_set = set(err_reqs)
                 ok_ready_reqs = [
                     (d_req_id, send_meta)
@@ -4268,10 +4280,11 @@ class MooncakeConnectorWorker:
             aborted_meta = self.reqs_need_send.get(transfer_id)
             if aborted_meta is None:
                 continue
+            aborted_meta.cancelled = True
             if aborted_meta.sending:
-                aborted_meta.cancelled = True  # the in-flight pull reports it
-                continue
+                continue  # the in-flight pull reports it
             del self.reqs_need_send[transfer_id]
+            aborted_meta.ready.set()
             if aborted_meta.awaiting_commit:
                 # Armed: the scheduler holds its blocks until reported.
                 self.finished_sending_reqs.add(aborted_meta.p_req_id)
