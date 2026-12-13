@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import Any, cast
 
+from openai.types.chat import ChatCompletionFunctionToolParam
 from transformers import PreTrainedTokenizerBase
 
 from vllm.config import VllmConfig
@@ -89,6 +90,23 @@ def _k3_text_parts(content: list[Any]) -> list[dict[str, str]] | None:
         if text is not None:
             parts.append({"type": "text", "text": cast(str, text)})
     return parts
+
+
+def _keep_k3_message_tools(
+    messages: list[ChatCompletionMessageParam],
+    conversation: list[ConversationMessage],
+) -> None:
+    """Keep dynamic tools declared on system or developer messages.
+
+    Parsing keeps a message's ``tools`` only for role "developer"; K3 declares
+    dynamic tools on "system" messages too, and its encoder renders them.
+    """
+    for request_message, message in zip(messages, conversation, strict=True):
+        if message["role"] not in ("system", "developer"):
+            continue
+        tools = request_message.get("tools")
+        if isinstance(tools, list):
+            message["tools"] = cast("list[ChatCompletionFunctionToolParam]", tools)
 
 
 def _prepare_k3_conversation(
@@ -302,6 +320,7 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         )
 
         _prepare_k3_conversation(messages, conversation, tool_attrs)
+        _keep_k3_message_tools(messages, conversation)
         prompt = parse_dec_only_prompt(self._apply_chat_template(conversation, params))
         if mm_data is not None:
             prompt["multi_modal_data"] = mm_data
@@ -325,6 +344,7 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         )
 
         _prepare_k3_conversation(messages, conversation, tool_attrs)
+        _keep_k3_message_tools(messages, conversation)
         token_ids = await self._apply_chat_template_async(conversation, params)
         prompt = parse_dec_only_prompt(token_ids)
         if mm_data is not None:
