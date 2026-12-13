@@ -1122,6 +1122,35 @@ class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
             vllm_config.cache_config.enable_prefix_caching = False
 
 
+class PackedEncoderConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.config.compilation import CompilationMode, CUDAGraphMode
+
+        parallel = vllm_config.parallel_config
+        if parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
+            raise NotImplementedError(
+                "Packed DeBERTa encoders require tensor_parallel_size=1 and "
+                "pipeline_parallel_size=1."
+            )
+        vllm_config.model_config._use_packed_encoder = True
+        # Grouping depends on full prompt boundaries, not just the token count.
+        vllm_config.compilation_config.mode = CompilationMode.NONE
+        vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+        vllm_config.cache_config.enable_prefix_caching = False
+        vllm_config.scheduler_config.enable_chunked_prefill = False
+
+
+class Gliner2DecideConfig(PackedEncoderConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        config = model_config.hf_config
+        if config.architecture != "span":
+            raise ValueError("Only the GLiNER2.5 Decide span checkpoint is supported")
+        if config.token_pooling not in ("first", "mean"):
+            raise ValueError("GLiNER2 Decide requires first or mean subtoken pooling")
+
+
 class GptOssForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -2207,7 +2236,15 @@ class ZayaForCausalLMConfig(VerifyAndUpdateConfig):
             kernel.linear_backend = "flashinfer_cutedsl"
 
 
+# Checkpoint hooks that also apply when --model-impl transformers is forced.
+TRANSFORMERS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
+    "DebertaModel": PackedEncoderConfig,
+    "DebertaV2Model": PackedEncoderConfig,
+    "Gliner2ForSchemaExtraction": Gliner2DecideConfig,
+}
+
 MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
+    **TRANSFORMERS_CONFIG_MAP,
     "AliceAIForCausalLM": AliceAIForCausalLMConfig,
     "ColBERTJinaRobertaModel": JinaRobertaModelConfig,
     "ColQwen3_5": ColQwen3_5Config,
