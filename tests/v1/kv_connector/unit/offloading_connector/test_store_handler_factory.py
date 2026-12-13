@@ -54,9 +54,6 @@ def _create_handlers(
             else manager_store_triggers
         ),
         events_tracker,
-        vllm_config,
-        kv_cache_config,
-        spec.extra_config,
     )
 
 
@@ -79,38 +76,3 @@ def test_a_trigger_of_the_layout_and_of_the_manager_raises():
             _make_mamba_hybrid_kv_cache_config(),
             manager_store_triggers=(StoreTrigger.ON_HANDOFF,),
         )
-
-
-def test_check_support_is_called_once_per_class(monkeypatch):
-    """A refusal is per handler class, before any handler is made."""
-    calls: list[tuple[type, object, object, object, object, object]] = []
-
-    def record(cls, config, vllm_config, kv_cache_config, extra_config, events_tracker):
-        calls.append(
-            (cls, config, vllm_config, kv_cache_config, extra_config, events_tracker)
-        )
-
-    monkeypatch.setattr(OnHandoffStoreHandler, "check_support", classmethod(record))
-    monkeypatch.setattr(OnComputeStoreHandler, "check_support", classmethod(record))
-    kv_cache_config = _make_mamba_hybrid_kv_cache_config()
-    vllm_config = _make_vllm_config(extra_config={"key": "value"})
-
-    _create_handlers(kv_cache_config, {"key": "value"}, vllm_config)
-
-    assert [cls for cls, *_ in calls] == [OnHandoffStoreHandler, OnComputeStoreHandler]
-    trackers = set()
-    for (
-        _,
-        _,
-        seen_vllm_config,
-        seen_kv_cache_config,
-        seen_extra_config,
-        tracker,
-    ) in calls:
-        assert seen_vllm_config is vllm_config
-        assert seen_kv_cache_config is kv_cache_config
-        assert seen_extra_config == {"key": "value"}
-        assert isinstance(tracker, OffloadingEventsTracker)
-        trackers.add(id(tracker))
-    # Every class gets the same tracker, which is the one the handler will get.
-    assert len(trackers) == 1

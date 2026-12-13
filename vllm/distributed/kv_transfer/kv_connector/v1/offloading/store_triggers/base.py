@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol
+from typing import ClassVar, Protocol
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     ReqId,
@@ -24,10 +24,6 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     StoreTrigger,
 )
-
-if TYPE_CHECKING:
-    from vllm.config import VllmConfig
-    from vllm.v1.kv_cache_interface import KVCacheConfig
 
 
 class StoreJobSink(Protocol):
@@ -92,27 +88,6 @@ class StoreTriggerHandler(ABC):
 
     # The trigger that this handler serves.
     trigger: ClassVar[StoreTrigger]
-
-    @classmethod
-    def check_support(
-        cls,
-        config: SchedulerOffloadConfig,
-        vllm_config: "VllmConfig",
-        kv_cache_config: "KVCacheConfig",
-        extra_config: Mapping[str, Any],
-        events_tracker: OffloadingEventsTracker,
-    ) -> None:
-        """Raise if this engine cannot run the handler's stores.
-
-        Args:
-            config: the resolved offloading config of this engine.
-            vllm_config: the engine config.
-            kv_cache_config: the KV cache layout of this engine.
-            extra_config: kv_connector_extra_config of this connector.
-            events_tracker: the events tracker that the handler will get.
-
-        """
-        return
 
     def __init__(
         self,

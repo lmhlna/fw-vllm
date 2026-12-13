@@ -324,9 +324,6 @@ class OffloadingConnectorScheduler:
             self.config,
             self.manager.store_triggers,
             self._events_tracker,
-            vllm_config,
-            kv_cache_config,
-            spec.extra_config,
         )
 
     # Read by has_pending_push_work(). Declared on the class so an instance

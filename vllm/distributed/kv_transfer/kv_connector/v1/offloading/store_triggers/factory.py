@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from collections.abc import Sequence
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
     OffloadingEventsTracker,
@@ -22,10 +21,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.on_o
     OnOverwriteStoreHandler,
 )
 from vllm.v1.kv_offload.base import StoreTrigger
-
-if TYPE_CHECKING:
-    from vllm.config import VllmConfig
-    from vllm.v1.kv_cache_interface import KVCacheConfig
 
 
 class StoreHandlerFactory:
@@ -53,9 +48,6 @@ class StoreHandlerFactory:
         config: SchedulerOffloadConfig,
         manager_store_triggers: Sequence[StoreTrigger],
         events_tracker: OffloadingEventsTracker,
-        vllm_config: "VllmConfig",
-        kv_cache_config: "KVCacheConfig",
-        extra_config: Mapping[str, Any],
     ) -> dict[StoreTrigger, StoreTriggerHandler]:
         """Make one handler per store trigger, in trigger order.
 
@@ -66,9 +58,6 @@ class StoreHandlerFactory:
             config: the offloading config of this engine.
             manager_store_triggers: the triggers that the manager asks for.
             events_tracker: the events tracker that the handlers will get.
-            vllm_config: the engine config.
-            kv_cache_config: the KV cache layout of this engine.
-            extra_config: kv_connector_extra_config of this connector.
 
         Returns:
             trigger -> handler instance.
@@ -80,10 +69,6 @@ class StoreHandlerFactory:
         """
         triggers = cls._get_store_triggers(config, manager_store_triggers)
         handler_classes = [cls._get_handler_cls(trigger) for trigger in triggers]
-        for handler_cls in handler_classes:
-            handler_cls.check_support(
-                config, vllm_config, kv_cache_config, extra_config, events_tracker
-            )
         return {
             trigger: handler_cls(config, events_tracker)
             for trigger, handler_cls in zip(triggers, handler_classes, strict=True)
