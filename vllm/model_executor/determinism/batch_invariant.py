@@ -280,6 +280,13 @@ def matmul_descriptor_persistent(
     return c
 
 
+def _is_large_tensor(t: torch.Tensor) -> bool:
+    return (
+        t.numel() > 0
+        and sum((s - 1) * st for s, st in zip(t.shape, t.stride())) >= 2**31
+    )
+
+
 def matmul_persistent(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -353,9 +360,9 @@ def matmul_persistent(
         c.stride(1),  #
         bias.stride(0) if bias is not None else 1,
         NUM_SMS=NUM_SMS,  #
-        A_LARGE=a.numel() > 2**31,
-        B_LARGE=b.numel() > 2**31,
-        C_LARGE=c.numel() > 2**31,
+        A_LARGE=_is_large_tensor(a),
+        B_LARGE=_is_large_tensor(b),
+        C_LARGE=_is_large_tensor(c),
         HAS_BIAS=bias is not None,
         **_get_matmul_config(M, N, K, dtype, configs[dtype]),
     )
@@ -930,9 +937,9 @@ def bmm_batch_invariant(a, b, *, out=None):
         c.stride(0),
         c.stride(1),
         c.stride(2),
-        A_LARGE=a.numel() > 2**31,
-        B_LARGE=b.numel() > 2**31,
-        C_LARGE=c.numel() > 2**31,
+        A_LARGE=_is_large_tensor(a),
+        B_LARGE=_is_large_tensor(b),
+        C_LARGE=_is_large_tensor(c),
         **cfg,
     )
 

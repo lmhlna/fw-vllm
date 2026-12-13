@@ -222,3 +222,35 @@ def test_mm_out_dtype_keeps_aten_dtype_checks():
     out = torch.empty((4, 32), dtype=torch.bfloat16, device=DEVICE_TYPE)
     with pytest.raises(RuntimeError, match="dtype of the provided out tensor"):
         torch.mm(a, b, out_dtype=torch.float32, out=out)
+
+
+@skip_unsupported
+def test_bmm_batch_invariant_int64_large_batch_stride():
+    """Verify bmm_batch_invariant promotes pid_b and strided spans >= 2**31 to int64."""
+    device = torch.device(DEVICE_TYPE)
+    if current_platform.is_cuda():
+        free_bytes, _ = torch.accelerator.get_memory_info()
+        if free_bytes < 6 * 1024**3:
+            pytest.skip("Requires at least 6 GiB free GPU memory")
+
+    torch.manual_seed(0)
+    a_full = torch.zeros((9, 16384, 16384), dtype=torch.bfloat16, device=device)
+    a_full[0, :64, :64] = torch.randn((64, 64), dtype=torch.bfloat16, device=device)
+    a_full[8, :64, :64] = torch.randn((64, 64), dtype=torch.bfloat16, device=device)
+
+    # 1. Contiguous BMM with a_full.numel() > 2**31 (batch 8 starts at 2**31).
+    b_col = torch.randn((9, 16384, 1), dtype=torch.bfloat16, device=device)
+    out_full = bi.bmm_batch_invariant(a_full, b_col)
+    torch.accelerator.synchronize()
+    torch.testing.assert_close(out_full, torch.bmm(a_full, b_col), rtol=1e-2, atol=1e-2)
+
+    # 2. Strided slice with numel() < 2**31 while stride(0) == 2**28 wraps at batch 8.
+    a_slice = a_full[:, :64, :64]
+    b_small = torch.randn((9, 64, 32), dtype=torch.bfloat16, device=device)
+    out_slice = bi.bmm_batch_invariant(a_slice, b_small)
+    torch.testing.assert_close(
+        out_slice, torch.bmm(a_slice, b_small), rtol=1e-2, atol=1e-2
+    )
+    assert torch.equal(
+        out_slice[8:9], bi.bmm_batch_invariant(a_slice[8:9], b_small[8:9])
+    )
