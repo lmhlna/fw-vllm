@@ -14,14 +14,14 @@ MODELS = [
         image_token_id=262144,
         # <start_of_image> and <end_of_image> are image layout tokens.
         ignore_token_ids=[255999, 256000],
-        hf_ppl=93.19341278076172,
+        hf_ppl=53.1751708984375,
     ),
     GenerateModelInfo(
         "google/gemma-4-E2B-it",
         image_token_id=258880,
         # <|image> and <image|> are image layout tokens.
         ignore_token_ids=[255999, 258882],
-        hf_ppl=56.341651916503906,
+        hf_ppl=46.60419464111328,
     ),
 ]
 
