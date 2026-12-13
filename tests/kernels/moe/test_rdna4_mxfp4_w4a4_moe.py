@@ -229,17 +229,17 @@ def _inputs(M, E, H, inter, top_k, routing, seed):
     return x, topk_w, topk_ids, w13, s13, w2, s2, expert_map
 
 
-def _one_hot_layer(H=256, inter=128, E=2):
-    """One token routed to expert 0 with weight 1, x and every weight code zero
+def _one_hot_layer(M=1, H=256, inter=128, E=2):
+    """M tokens routed to expert 0 with weight 1, x and every weight code zero
     and every E8M0 scale 127 (1.0), for a test to set single entries."""
     u8 = dict(dtype=torch.uint8, device="cuda")
     w13 = torch.zeros((E, 2 * inter, H // 2), **u8)
     s13 = torch.full((E, 2 * inter, H // 32), 127, **u8)
     w2 = torch.zeros((E, H, inter // 2), **u8)
     s2 = torch.full((E, H, inter // 32), 127, **u8)
-    x = torch.zeros((1, H), dtype=torch.bfloat16, device="cuda")
-    topk_w = torch.ones((1, 1), device="cuda")
-    topk_ids = torch.zeros((1, 1), dtype=torch.int32, device="cuda")
+    x = torch.zeros((M, H), dtype=torch.bfloat16, device="cuda")
+    topk_w = torch.ones((M, 1), device="cuda")
+    topk_ids = torch.zeros((M, 1), dtype=torch.int32, device="cuda")
     return x, topk_w, topk_ids, w13, s13, w2, s2, None
 
 
@@ -380,41 +380,57 @@ def test_rdna4_mxfp4_decode_keeps_each_mxfp4_group_scale(projection, monkeypatch
     _assert_bitwise_equal(out, ref)
 
 
+EXTREME_SCALES = (
+    [("gate_up", e) for e in (64, 200, 240, 241, 242, 248, 250, 253)]
+    + [("down", e) for e in (241, 242, 254)]
+    + [("down_h", 210)]
+)
+
+
 @rdna4_only
 @pytest.mark.parametrize(
-    "projection,scale",
-    [("gate_up", e) for e in (1, 2, 64, 200, 240, 241, 242, 253)]
-    + [("down", e) for e in (241, 242, 254)],
+    "M,projection,scale",
+    [(1, "gate_up", 1), (1, "gate_up", 2)]
+    + [(M, *case) for M in (1, 65) for case in EXTREME_SCALES],
 )
 @torch.inference_mode()
-def test_rdna4_mxfp4_decode_extreme_e8m0_scales(projection, scale, monkeypatch):
+def test_rdna4_mxfp4_experts_extreme_e8m0_scales(M, projection, scale, monkeypatch):
     """One product of 1.0 codes under the E8M0 scale 2^(scale - 127), on the
     gate and up weights (with x = 2^(127 - scale), so gate = up = 1) or on the
-    down weight: the output is 0.75 times that scale for the down weight."""
+    down weight, whose input is 0.75 (or 2^40 for down_h). x = 2^126 and 2^125
+    are past the prefill kernels' activation range: one token only there."""
     from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
         RDNA4Mxfp4W4A4Experts,
     )
     from vllm.v1.worker.workspace import init_workspace_manager
 
     init_workspace_manager(torch.accelerator.current_device_index())
-    args = x, _, _, w13, s13, w2, s2, _ = _one_hot_layer()
+    args = x, _, _, w13, s13, w2, s2, _ = _one_hot_layer(M)
     inter = w13.size(1) // 2
     w13[0, [0, inter], 0] = ONE
     w2[0, 0, 0] = ONE
+    x[:, 0] = 1.0
     if projection == "gate_up":
-        x[0, 0] = 2.0 ** (127 - scale)
+        x[:, 0] = 2.0 ** (127 - scale)
         s13[0, [0, inter], 0] = scale
         expected = 0.75
-    else:
-        x[0, 0] = 1.0
+    elif projection == "down":
         s2[0, 0, 0] = scale
         expected = 0.75 * 2.0 ** (scale - 127)
+    else:
+        # gate = up = 2^20, h = silu(2^20) * 2^20 = 2^40.
+        s13[0, [0, inter], 0] = 127 + 20
+        s2[0, 0, 0] = scale
+        expected = 2.0 ** (40 + scale - 127)
     calls = _spy_kernel(monkeypatch)
+    prefill_calls = _spy_prefill(monkeypatch)
     out = _run_moe(RDNA4Mxfp4W4A4Experts, True, *args)
     ref = _run_moe(OCP_MXQuantizationEmulationTritonExperts, True, *args)
 
-    assert calls == [1]
-    assert ref[0, 0].item() == expected
+    assert calls == ([1] if M == 1 else [])
+    # The prefill kernels take E8M0 weight scales up to 248.
+    assert prefill_calls == ([M] if M > 64 and scale <= 248 else [])
+    assert (ref[:, 0] == expected).all()
     _assert_bitwise_equal(out, ref)
 
 
