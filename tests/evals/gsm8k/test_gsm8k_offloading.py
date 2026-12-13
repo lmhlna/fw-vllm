@@ -55,7 +55,7 @@ def _kv_transfer_config(
     connector: str,
     cpu_gib: int = 4,
     spec_name: str = "CPUOffloadingSpec",
-    store_when: list[str] | None = None,
+    store_trigger: str | None = None,
 ) -> str:
     if connector == "OffloadingConnector":
         extra_config = {
@@ -63,8 +63,8 @@ def _kv_transfer_config(
             "cpu_bytes_to_use": cpu_gib << 30,
             "eviction_policy": "lru",
         }
-        if store_when is not None:
-            extra_config["store_when"] = store_when
+        if store_trigger is not None:
+            extra_config["store_trigger"] = store_trigger
         return json.dumps(
             {
                 "kv_connector": "OffloadingConnector",
@@ -153,7 +153,7 @@ class OffloadingModelConfig:
     cpu_offload_gib: int = 4
     startup_timeout: int = 600
     spec_name: str = "CPUOffloadingSpec"
-    # `store_when` of the offloading connector, for example ["on_overwrite"].
+    # `store_trigger` of the offloading connector, for example "on_overwrite".
     store_when: list[str] | None = None
     assert_reload: bool = False
     num_shots: int = NUM_FEWSHOT
@@ -242,7 +242,7 @@ MODELS = [
             "--tensor-parallel-size",
             "2",
         ],
-        store_when=["on_overwrite"],
+        store_trigger="on_overwrite",
         cpu_offload_gib=1,
         # Lazy stores happen only when a block is reused, so a second run that
         # skipped its reload must fail here.
@@ -260,7 +260,7 @@ MODELS = [
             "--tensor-parallel-size",
             "2",
         ],
-        store_when=["on_overwrite"],
+        store_trigger="on_overwrite",
         cpu_offload_gib=1,
         assert_reload=True,
         startup_timeout=1200,
@@ -378,7 +378,10 @@ def test_gsm8k_offloading_correctness(cfg: OffloadingModelConfig):
         "--no-disable-hybrid-kv-cache-manager",
         "--kv-transfer-config",
         _kv_transfer_config(
-            cfg.connector, cfg.cpu_offload_gib, cfg.spec_name, cfg.store_when
+            cfg.connector,
+            cfg.cpu_offload_gib,
+            cfg.spec_name,
+            cfg.store_trigger,
         ),
         "--disable-uvicorn-access-log",
         *cfg.extra_server_args,

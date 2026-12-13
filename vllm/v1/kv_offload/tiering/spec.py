@@ -53,8 +53,8 @@ Example out-of-tree tier configuration:
 """
 
 import threading
-from collections.abc import Collection, Mapping
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, ClassVar
 
 from typing_extensions import override
 
@@ -361,7 +361,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
     # The layout adds the handoff trigger when it needs one, so the config
     # cannot name it. Only the eager trigger has multi-tier support.
-    STORE_TRIGGERS_ALLOWED: Collection[StoreTrigger] = (StoreTrigger.ON_COMPUTE,)
+    STORE_TRIGGERS_ALLOWED: ClassVar[tuple[StoreTrigger, ...]] = (
+        StoreTrigger.ON_COMPUTE,
+    )
 
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)

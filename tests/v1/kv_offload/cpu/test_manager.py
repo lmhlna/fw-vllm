@@ -3332,11 +3332,6 @@ def test_on_overwrite_refuses_a_store_threshold():
         make_cpu_manager(store_threshold=2, store_triggers=(StoreTrigger.ON_OVERWRITE,))
 
 
-def test_manager_exposes_the_store_triggers_it_was_given():
-    triggers = (StoreTrigger.ON_OVERWRITE, StoreTrigger.ON_COMPUTE)
-    assert make_cpu_manager(store_triggers=triggers).store_triggers == triggers
-
-
 def test_two_triggers_store_one_copy_of_a_key():
     """A manager with both triggers drops a key that the other trigger stores
     or has in flight, so the handlers need not know of each other."""

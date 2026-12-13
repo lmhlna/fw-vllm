@@ -145,8 +145,8 @@ class LookupResult(Enum):
 class StoreTrigger(Enum):
     """Why the connector asks the manager to store the keys.
 
-    Set with the store_when key of kv_connector_extra_config, by the value of
-    each trigger.
+    Set with the store_trigger key of kv_connector_extra_config, by the
+    value of each trigger.
     """
 
     # The chunks are complete. The eager store.
@@ -475,21 +475,6 @@ class OffloadingManager(ABC):
 
         """
         pass
-
-    @property
-    def store_triggers(self) -> tuple[StoreTrigger, ...]:
-        """The store triggers that this manager asks for, without duplicates.
-
-        The scheduler makes one store handler per trigger, in this order, after
-        the handlers that the KV cache layout requires. A manager with more than
-        one trigger can get the same key from two handlers, so prepare_store
-        must drop the keys that are stored or that have a store in flight.
-
-        A trigger whose stores belong to no request is submitted before the
-        forward pass of its step, so its source blocks must already hold final
-        data.
-        """
-        return (StoreTrigger.ON_COMPUTE,)
 
     @abstractmethod
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
@@ -834,10 +819,49 @@ class OffloadingWorker(ABC):
         return
 
 
+def parse_store_trigger(
+    extra_config: Mapping[str, Any],
+    allowed: Collection[StoreTrigger],
+) -> tuple[StoreTrigger, ...]:
+    """Resolve the store_trigger key into the triggers that offload a chunk.
+
+    Args:
+        extra_config: kv_connector_extra_config of this connector.
+        allowed: the triggers that this tier can serve.
+
+    Returns:
+        The configured trigger as a one-item tuple.
+
+    Raises:
+        ValueError: on a name that `StoreTrigger` does not know, or on a
+            trigger that this tier cannot serve.
+
+    """
+    value = extra_config.get("store_trigger", StoreTrigger.ON_COMPUTE.value)
+    try:
+        trigger = StoreTrigger(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"store_trigger must be one of {[t.value for t in StoreTrigger]}, "
+            f"got {value!r}"
+        ) from exc
+    if trigger not in allowed:
+        raise ValueError(
+            f"store_trigger must be one of {[t.value for t in allowed]}, "
+            f"got {trigger.value}"
+        )
+    return (trigger,)
+
+
 class OffloadingSpec(ABC):
     """Spec for an offloading connector"""
 
     supports_canonical_layout: ClassVar[bool] = False
+    # The store triggers that this tier can serve. A subclass widens or
+    # narrows it; the scheduler makes one handler per trigger.
+    STORE_TRIGGERS_ALLOWED: ClassVar[tuple[StoreTrigger, ...]] = (
+        StoreTrigger.ON_COMPUTE,
+    )
 
     @classmethod
     def build_metric_definitions(
@@ -890,6 +914,9 @@ class OffloadingSpec(ABC):
         # serves loads.
         self.access_mode: OffloadAccessMode = OffloadAccessMode.from_config(
             self.extra_config.get("access_mode")
+        )
+        self.store_triggers = parse_store_trigger(
+            self.extra_config, self.STORE_TRIGGERS_ALLOWED
         )
 
         self.tokens_per_block = tuple(group.tokens_per_block for group in config.groups)

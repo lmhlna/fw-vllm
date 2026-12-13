@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Collection, Mapping
-from typing import Any
+from typing import Any, ClassVar
 
 from typing_extensions import override
 
@@ -51,42 +50,9 @@ def _all_workers_barrier() -> None:
     group.barrier()
 
 
-def parse_store_triggers(
-    extra_config: Mapping[str, Any],
-    allowed: Collection[StoreTrigger],
-    default: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,),
-) -> tuple[StoreTrigger, ...]:
-    """Resolve the store_when key into the triggers that offload a chunk.
-
-    Args:
-        extra_config: the connector extra config.
-        allowed: the triggers that this tier can serve.
-        default: the triggers to use when the config names none.
-
-    Returns:
-        The configured triggers, in the configured order.
-
-    Raises:
-        ValueError: on an empty list, on a name that `StoreTrigger` does not
-            know, or on a trigger that this tier cannot serve.
-
-    """
-    store_when = extra_config.get("store_when", default)
-    if not store_when:
-        raise ValueError("store_when must name at least one store trigger.")
-    triggers = tuple(StoreTrigger(value) for value in store_when)
-    unsupported = [trigger.value for trigger in triggers if trigger not in allowed]
-    if unsupported:
-        raise ValueError(
-            f"store_when must be a subset of "
-            f"{[trigger.value for trigger in allowed]}, got {unsupported}"
-        )
-    return triggers
-
-
 class CPUOffloadingSpec(OffloadingSpec):
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
-    STORE_TRIGGERS_ALLOWED: Collection[StoreTrigger] = (
+    STORE_TRIGGERS_ALLOWED: ClassVar[tuple[StoreTrigger, ...]] = (
         StoreTrigger.ON_COMPUTE,
         StoreTrigger.ON_OVERWRITE,
     )
@@ -296,9 +262,6 @@ class CPUOffloadingSpec(OffloadingSpec):
         self.eviction_policy: str = self.extra_config.get("eviction_policy", "lru")
         self.cache_policy_module_path: str | None = self.extra_config.get(
             "cache_policy_module_path"
-        )
-        self.store_triggers = parse_store_triggers(
-            self.extra_config, self.STORE_TRIGGERS_ALLOWED
         )
 
     @classmethod

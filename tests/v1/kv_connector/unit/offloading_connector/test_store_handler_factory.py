@@ -49,7 +49,7 @@ def _create_handlers(
     return StoreHandlerFactory.create_handlers(
         config,
         (
-            spec.get_manager().store_triggers
+            spec.store_triggers
             if manager_store_triggers is None
             else manager_store_triggers
         ),

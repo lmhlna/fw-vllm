@@ -341,6 +341,7 @@ def test_swa_offload_window_covers_unaligned_hit(
         async_init=False,
         extra_config={},
         access_mode=OffloadAccessMode.READWRITE,
+        store_triggers=(StoreTrigger.ON_COMPUTE,),
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=False, self_describing_kv_events=False
         ),
@@ -4622,32 +4623,25 @@ def test_req_context_counts_snapshot_per_call_and_freeze_at_finish(registered):
     assert all(v is None for v in snapshot(synthetic).values())
 
 
-@pytest.mark.parametrize(
-    "store_when",
-    [
-        ["on_compute"],
-        ["on_overwrite"],
-        ["on_overwrite", "on_compute"],
-    ],
-)
-def test_scheduler_makes_a_handler_per_manager_trigger(request_runner, store_when):
-    """The manager selects the triggers, after the layout handlers."""
+@pytest.mark.parametrize("store_trigger", ["on_compute", "on_overwrite"])
+def test_scheduler_makes_a_handler_per_store_trigger(request_runner, store_trigger):
+    """The spec selects the trigger, after the layout handlers."""
     runner = request_runner(
         block_size=4,
         num_gpu_blocks=10,
         async_scheduling=False,
         extra_config_overrides={
-            "store_when": store_when,
+            "store_trigger": store_trigger,
             "self_describing_kv_events": False,
         },
     )
     assert [
         trigger.value for trigger in runner.connector_scheduler._store_handlers
-    ] == store_when
+    ] == [store_trigger]
 
 
 _LAZY_EXTRA_CONFIG = {
-    "store_when": ["on_overwrite"],
+    "store_trigger": "on_overwrite",
     "self_describing_kv_events": False,
 }
 
@@ -4709,12 +4703,12 @@ def _offered_keys(offers, trigger: StoreTrigger) -> list:
 @pytest.mark.parametrize(
     "extra_config",
     [
-        {"store_when": []},
-        {"store_when": ["on_compute", "on_compute"]},
+        {"store_trigger": ""},
+        {"store_trigger": "on_compute,on_overwrite"},
     ],
 )
 def test_unsupported_store_triggers_raise(request_runner, extra_config):
-    """Bad manager trigger lists are refused."""
+    """Bad trigger values are refused."""
     with pytest.raises(ValueError):
         request_runner(
             block_size=4,
@@ -5659,7 +5653,7 @@ def test_lazy_mode_supports_self_describing_events(request_runner):
         block_size=4,
         num_gpu_blocks=10,
         async_scheduling=False,
-        extra_config_overrides={"store_when": ["on_overwrite"]},
+        extra_config_overrides={"store_trigger": "on_overwrite"},
     )
     assert _on_overwrite(runner.connector_scheduler)
 
@@ -5764,61 +5758,6 @@ def test_a_load_completing_after_its_blocks_were_reused_records_nothing(
     assert not set(loaded_keys) & recorded
     assert not set(loaded_keys) & set(_offered_keys(offers, StoreTrigger.ON_OVERWRITE))
     assert overwrite_map.pending_loads == {}
-
-
-def _offers_per_trigger(
-    request_runner, store_when: list[str], async_scheduling: bool
-) -> dict[StoreTrigger, list[tuple[tuple, bool]]]:
-    """Run loads, compute stores and overwrites, and record each offer.
-
-    The manager accepts every offered key, so each handler sees the same
-    manager answers with or without the other handlers.
-    """
-    runner = request_runner(
-        block_size=4,
-        num_gpu_blocks=8,
-        async_scheduling=async_scheduling,
-        extra_config_overrides={
-            "store_when": store_when,
-            "self_describing_kv_events": False,
-        },
-    )
-    offers: dict[StoreTrigger, list[tuple[tuple, bool]]] = {}
-
-    def prepare_store(keys, req_context, trigger):
-        offers.setdefault(trigger, []).append((tuple(keys), req_context is None))
-        return generate_store_output(keys)
-
-    runner.manager.prepare_store.side_effect = prepare_store
-    scheduler = runner.connector_scheduler
-    scheduler._maximal_prefix_lookup = _stub_prefix_hits(2)
-    runner.new_request(token_ids=list(range(12)))
-    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
-    del scheduler._maximal_prefix_lookup
-    for start in (100, 200):
-        runner.new_request(token_ids=list(range(start, start + 20)))
-        runner._run(decoded_tokens=[1, EOS_TOKEN_ID], complete_transfers=True)
-    return offers
-
-
-@pytest.mark.parametrize("async_scheduling", [True, False])
-def test_store_handlers_do_not_depend_on_each_other(
-    request_runner, async_scheduling: bool
-):
-    """Each handler makes the same offers alone, with the other handler, and
-    in either order."""
-    alone = {
-        trigger: _offers_per_trigger(request_runner, [trigger.value], async_scheduling)
-        for trigger in (StoreTrigger.ON_COMPUTE, StoreTrigger.ON_OVERWRITE)
-    }
-    for order in (
-        ["on_compute", "on_overwrite"],
-        ["on_overwrite", "on_compute"],
-    ):
-        together = _offers_per_trigger(request_runner, order, async_scheduling)
-        for trigger, offers in alone.items():
-            assert offers[trigger]
-            assert together[trigger] == offers[trigger], (order, trigger)
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
@@ -10224,7 +10163,7 @@ class TestMambaHybridOffloadServing:
         """The lazy mode needs no Mamba refusal: the layout adds the handoff
         handler for a mamba-align group, and that handler stores the group."""
         scheduler = self._make_scheduler(
-            store_when=["on_overwrite"], self_describing_kv_events=False
+            store_trigger="on_overwrite", self_describing_kv_events=False
         )
         assert list(scheduler._store_handlers) == [
             StoreTrigger.ON_HANDOFF,
@@ -10282,7 +10221,7 @@ class TestMambaHybridOffloadServing:
     def test_lazy_mode_accepts_a_mamba_layout(self):
         """A Mamba layout needs zeroing, which the flush orders before the copy."""
         scheduler = self._make_scheduler(
-            store_when=["on_overwrite"], self_describing_kv_events=False
+            store_trigger="on_overwrite", self_describing_kv_events=False
         )
         assert _on_overwrite(scheduler)
         assert _on_handoff(scheduler)

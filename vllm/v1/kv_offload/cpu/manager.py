@@ -403,11 +403,6 @@ class CPUOffloadingManager(OffloadingManager):
                 self._policy.mark_evictable(key)
         self._add_removed_event(removed_keys)
 
-    @property
-    @override
-    def store_triggers(self) -> tuple[StoreTrigger, ...]:
-        return self._store_triggers
-
     @override
     def prepare_store(
         self,

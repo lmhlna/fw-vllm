@@ -25,6 +25,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     ReqContext,
     RequestOffloadingContext,
+    StoreTrigger,
     TierFilter,
     TierMatcher,
     get_offload_block_hash,
@@ -108,6 +109,8 @@ def resolve_mamba_align_size(
 
 class SchedulerOffloadConfig(NamedTuple):
     kv_group_configs: tuple[GroupOffloadConfig, ...]
+    # The triggers that the offloading spec serves, in handler order.
+    store_triggers: tuple[StoreTrigger, ...]
     blocks_per_chunk: int
     tokens_per_hash: int
     num_workers: int
@@ -256,6 +259,7 @@ class SchedulerOffloadConfig(NamedTuple):
         return cls(
             num_workers=vllm_config.parallel_config.world_size,
             kv_group_configs=kv_group_configs,
+            store_triggers=spec.store_triggers,
             blocks_per_chunk=spec.blocks_per_chunk,
             tokens_per_hash=spec.tokens_per_hash,
             offload_prompt_only=spec.offload_prompt_only,

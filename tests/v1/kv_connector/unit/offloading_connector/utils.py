@@ -69,14 +69,11 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
     StepEndContext,
     StepResult,
+    StoreTrigger,
     TransferResult,
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
-from vllm.v1.kv_offload.cpu.spec import (
-    CPUOffloadingSpec,
-    parse_store_triggers,
-)
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -241,6 +238,8 @@ def record_transfers(manager: MagicMock, context: StepEndContext) -> StepResult:
 
 
 class MockOffloadingSpec(OffloadingSpec):
+    STORE_TRIGGERS_ALLOWED = (StoreTrigger.ON_COMPUTE, StoreTrigger.ON_OVERWRITE)
+
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         self.async_init = bool(self.extra_config.get("async_init", False))
@@ -271,11 +270,6 @@ class MockOffloadingSpec(OffloadingSpec):
             return result
 
         _cm.resolve_device_pointers = _tracking_resolve
-        # The manager is a mock, so give it the triggers of the CPU spec.
-        self.store_triggers = parse_store_triggers(
-            self.extra_config, CPUOffloadingSpec.STORE_TRIGGERS_ALLOWED
-        )
-        self.manager.store_triggers = self.store_triggers
 
     def get_manager(self) -> OffloadingManager:
         return self.manager
