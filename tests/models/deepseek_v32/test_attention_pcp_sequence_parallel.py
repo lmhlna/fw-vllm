@@ -18,8 +18,8 @@ from vllm.outputs import CompletionOutput
 
 
 @pytest.fixture(scope="module")
-def shardq_checkpoint(tmp_path_factory):
-    path = tmp_path_factory.mktemp("deepseek_v32_shardq")
+def attention_pcp_checkpoint(tmp_path_factory):
+    path = tmp_path_factory.mktemp("deepseek_v32_attention_pcp")
     config = DeepseekV32Config(
         vocab_size=1024,
         hidden_size=256,
@@ -72,11 +72,11 @@ def shardq_checkpoint(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def shardq_mtp_checkpoint(shardq_checkpoint, tmp_path_factory):
-    path = tmp_path_factory.mktemp("deepseek_v32_shardq_mtp")
-    config = DeepseekV32Config.from_pretrained(shardq_checkpoint)
+def attention_pcp_mtp_checkpoint(attention_pcp_checkpoint, tmp_path_factory):
+    path = tmp_path_factory.mktemp("deepseek_v32_attention_pcp_mtp")
+    config = DeepseekV32Config.from_pretrained(attention_pcp_checkpoint)
     config.num_nextn_predict_layers = 1
-    weights = load_file(Path(shardq_checkpoint) / "model.safetensors")
+    weights = load_file(Path(attention_pcp_checkpoint) / "model.safetensors")
     for name, tensor in list(weights.items()):
         if name.startswith("model.layers.1."):
             weights[name.replace("model.layers.1.", "model.layers.2.")] = tensor.clone()
@@ -116,14 +116,14 @@ def _layout(worker):
     )
 
 
-def _check_local_execution(worker, *, sequence_parallel=True, min_tokens=1024):
+def _check_local_execution(worker, *, local_projections, min_tokens=1024):
     from vllm.forward_context import get_forward_context
     from vllm.model_executor.layers.attention.sparse_mla_attention import (
         SparseMLACommonMetadata,
     )
 
     model = worker.model_runner.model.model
-    worker.shardq_observed_rows = []
+    worker.observed_rows = []
 
     def check_rows(module, args, *, projection):
         metadata = get_forward_context().attn_metadata
@@ -131,14 +131,13 @@ def _check_local_execution(worker, *, sequence_parallel=True, min_tokens=1024):
         layer_metadata = metadata[model.layers[0].self_attn.layer_name]
         assert isinstance(layer_metadata, SparseMLACommonMetadata)
         full_rows = layer_metadata.num_actual_tokens
-        local_rows = (
+        expected = (
             (full_rows + 1) // 2
-            if sequence_parallel and full_rows >= min_tokens
+            if projection in local_projections and full_rows >= min_tokens
             else full_rows
         )
-        expected = local_rows if projection == "A" else full_rows
         assert args[0].shape[0] == expected, (projection, full_rows, expected)
-        worker.shardq_observed_rows.append((projection, full_rows, args[0].shape[0]))
+        worker.observed_rows.append((projection, full_rows, args[0].shape[0]))
 
     for layer in model.layers:
         layer.self_attn.fused_qkv_a_proj.register_forward_pre_hook(
@@ -154,7 +153,7 @@ def _check_local_execution(worker, *, sequence_parallel=True, min_tokens=1024):
 
 
 def _observed_rows(worker):
-    return worker.shardq_observed_rows
+    return worker.observed_rows
 
 
 @pytest.mark.parametrize(
@@ -163,7 +162,7 @@ def _observed_rows(worker):
         "use_lora",
         "spec_method",
         "cudagraph_mode",
-        "use_shardq",
+        "use_attention_pcp",
         "kv_cache_dtype",
         "residual_sp_min_tokens",
     ),
@@ -188,29 +187,29 @@ def _observed_rows(worker):
         "ngram",
         "mtp",
         "mtp-cudagraph",
-        "bf16-no-shardq",
-        "fp8-no-shardq",
-        "mtp-cudagraph-no-shardq",
+        "bf16-no-attention-pcp",
+        "fp8-no-attention-pcp",
+        "mtp-cudagraph-no-attention-pcp",
         "mtp-cudagraph-full-fallback",
         "bf16-custom-sp-threshold",
         "bf16-no-sp",
     ],
 )
-def test_shardq_keeps_tp_weights_and_projects_local_rows(
+def test_attention_pcp_keeps_tp_weights_and_projects_local_rows(
     vllm_runner,
-    shardq_checkpoint,
-    shardq_mtp_checkpoint,
+    attention_pcp_checkpoint,
+    attention_pcp_mtp_checkpoint,
     monkeypatch,
     caplog_vllm,
     quantization,
     use_lora,
     spec_method,
     cudagraph_mode,
-    use_shardq,
+    use_attention_pcp,
     kv_cache_dtype,
     residual_sp_min_tokens,
 ):
-    """Preserve TP generation across the SP threshold, with or without ShardQ."""
+    """Preserve TP generation across the SP threshold, with or without attention PCP."""
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", str(residual_sp_min_tokens))
     caplog_vllm.set_level(logging.INFO, logger="vllm.v1.metrics.loggers")
@@ -222,7 +221,7 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
             speculative_config["index_share_for_mtp_iteration"] = True
         else:
             speculative_config.update(prompt_lookup_min=1, prompt_lookup_max=3)
-    shardq_min_tokens = 4 if spec_method else 64
+    attention_pcp_min_tokens = 4 if spec_method else 64
     max_tokens = 16 if spec_method else 4
     prompts = [
         {"prompt_token_ids": [2 + i % 997 for i in range(n)]} for n in (1537, 17, 3)
@@ -233,10 +232,16 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
     outputs: list[list[CompletionOutput]] = []
     layouts = []
     sequence_parallel = not use_lora and residual_sp_min_tokens > 0
+    pcp_sizes = {} if use_attention_pcp else {"attention": 1}
+    if use_lora:
+        # LoRA needs global row indices, so Q must stay head-sharded.
+        pcp_sizes["q_proj"] = 2
     threshold = residual_sp_min_tokens or 1024
     for max_num_batched_tokens in (threshold - 1, threshold + 1):
         with vllm_runner(
-            shardq_mtp_checkpoint if spec_method == "mtp" else shardq_checkpoint,
+            attention_pcp_mtp_checkpoint
+            if spec_method == "mtp"
+            else attention_pcp_checkpoint,
             tensor_parallel_size=2,
             enable_expert_parallel=True,
             all2all_backend="allgather_reducescatter",
@@ -270,11 +275,11 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
             kv_cache_dtype=kv_cache_dtype,
             attention_config={
                 "backend": "FLASHMLA_SPARSE",
-                "sparse_mla_shard_q": use_shardq,
-                "sparse_mla_shard_q_min_tokens": shardq_min_tokens
-                if use_shardq
+                "sparse_mla_attention_pcp_min_tokens": attention_pcp_min_tokens
+                if use_attention_pcp
                 else 2048,
             },
+            prefill_context_parallel_group_sizes=pcp_sizes,
             gpu_memory_utilization=0.1,
         ) as runner:
             caplog_vllm.clear()
@@ -283,10 +288,11 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
             enabled = runner.llm.collective_rpc(
                 lambda worker: (
                     worker.model_runner.model.model.use_residual_sequence_parallel,
-                    worker.model_runner.model.model.layers[0].self_attn.use_shardq,
+                    worker.model_runner.model.model.layers[0].self_attn.parallel_group
+                    is not None,
                 )
             )
-            assert enabled == [(sequence_parallel, use_shardq)] * 2
+            assert enabled == [(sequence_parallel, use_attention_pcp)] * 2
             if cudagraph_mode == "FULL":
                 assert (
                     runner.llm.collective_rpc(
@@ -300,7 +306,7 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
                 runner.llm.collective_rpc(
                     partial(
                         _check_local_execution,
-                        sequence_parallel=sequence_parallel,
+                        local_projections=("A",) if sequence_parallel else (),
                         min_tokens=residual_sp_min_tokens,
                     )
                 )
@@ -342,3 +348,75 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
         name_0="Below SP threshold",
         name_1="Above SP threshold",
     )
+
+
+def test_parallel_groups_match_tp(vllm_runner, attention_pcp_checkpoint, monkeypatch):
+    """Compare uneven and mixed steps with different query and KV owners."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "0")
+
+    def run(*, pcp=1, q_pcp=1, dcp=1, indexer_dcp=1):
+        with vllm_runner(
+            attention_pcp_checkpoint,
+            tensor_parallel_size=2 // pcp,
+            prefill_context_parallel_size=pcp,
+            prefill_context_parallel_group_sizes={"q_proj": q_pcp},
+            decode_context_parallel_size=dcp,
+            decode_context_parallel_group_sizes={"indexer": indexer_dcp},
+            dcp_comm_backend="ag_rs",
+            cp_kv_cache_interleave_size=4 if pcp > 1 else 1,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            skip_tokenizer_init=True,
+            dtype="bfloat16",
+            enforce_eager=True,
+            max_model_len=2048,
+            max_num_batched_tokens=1537,
+            max_num_seqs=4,
+            block_size=64,
+            kv_cache_dtype="fp8_ds_mla",
+            attention_config={"backend": "FLASHMLA_SPARSE"},
+            gpu_memory_utilization=0.1,
+        ) as runner:
+            llm = runner.llm
+            if pcp == 1:
+                for layout in llm.collective_rpc(_layout):
+                    assert layout[2] == 2 // q_pcp
+                local = ("A", "B") if q_pcp == 2 else ()
+                llm.collective_rpc(
+                    partial(_check_local_execution, local_projections=local)
+                )
+            # The second prompt shares a step with the first prompt's decode.
+            results = llm.generate(
+                [
+                    {"prompt_token_ids": [2 + i % 997 for i in range(n)]}
+                    for n in (1537, 1536)
+                ],
+                SamplingParams(
+                    temperature=0, max_tokens=4, ignore_eos=True, logprobs=16
+                ),
+                use_tqdm=False,
+            )
+            if pcp == 1:
+                for rows in llm.collective_rpc(_observed_rows):
+                    assert ("B", 1537, 1537 if q_pcp == 1 else 769) in rows
+                    assert ("B", 1, 1) in rows
+            return [
+                (list(r.outputs[0].token_ids), "", r.outputs[0].logprobs)
+                for r in results
+            ]
+
+    reference = run()
+    for name, sizes in (
+        ("Attention DCP", {"dcp": 2}),
+        ("Indexer DCP", {"indexer_dcp": 2}),
+        ("Token-sharded Q", {"q_pcp": 2}),
+        ("PCP with DCP", {"pcp": 2, "dcp": 2, "indexer_dcp": 2}),
+        ("PCP with indexer DCP", {"pcp": 2, "indexer_dcp": 2}),
+    ):
+        check_logprobs_close(
+            outputs_0_lst=reference,
+            outputs_1_lst=run(**sizes),
+            name_0="TP",
+            name_1=name,
+        )

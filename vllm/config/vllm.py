@@ -58,7 +58,7 @@ from .mamba import (
 from .model import ModelConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
-from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
+from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig, ParallelGroup
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
@@ -2148,6 +2148,34 @@ class VllmConfig:
                     "and QSA models with indexer_budget."
                 )
 
+        parallel_config = self.parallel_config
+        tp = parallel_config.tensor_parallel_size
+        dcp = parallel_config.decode_context_parallel_size
+        pcp_sizes = parallel_config.prefill_context_parallel_group_sizes
+        if pcp_sizes.get(ParallelGroup.Q_PROJ, 1) > 1 and (
+            not current_platform.is_cuda()
+            or parallel_config.pipeline_parallel_size > 1
+            or self.attention_config.hisparse_config is not None
+            or self.lora_config is not None
+        ):
+            logger.warning_once(
+                "Ignoring -pcp.q_proj. It requires CUDA, PP=1 and no HiSparse or LoRA."
+            )
+            del pcp_sizes[ParallelGroup.Q_PROJ]
+        indexer = parallel_config.for_group(ParallelGroup.INDEXER)
+        if (
+            self.model_config is not None
+            and hasattr(self.model_config.hf_text_config, "index_topk")
+            and parallel_config.prefill_context_parallel_size == 1
+            # Under DCP the attention PCP group is the DCP group, which the
+            # indexer's must match.
+            and dcp in (1, tp)
+            and indexer.decode_context_parallel_size == dcp
+        ):
+            # Sparse-MLA (DSA) attention splits prefill queries by token across
+            # the TP ranks.
+            pcp_sizes.setdefault(ParallelGroup.ATTENTION, tp)
+
         self._normalize_piecewise_cudagraph_mode(
             breakable_cudagraph_enabled=breakable_cudagraph_enabled
         )
@@ -3959,7 +3987,7 @@ class VllmConfig:
 
         # Runs after adjust_dcp_kv_cache_interleave_size, so an auto-resolved NIXL
         # interleave is already the local block size here.
-        if self.parallel_config.decode_context_parallel_size > 1:
+        if self.parallel_config.max_dcp_size > 1:
             assert (
                 self.parallel_config.cp_kv_cache_interleave_size <= block_size
                 and block_size % self.parallel_config.cp_kv_cache_interleave_size == 0

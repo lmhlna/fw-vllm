@@ -390,8 +390,8 @@ def _patch_init_deps(monkeypatch, *, speculative: bool = False):
         ),
         model_config=SimpleNamespace(dtype=torch.bfloat16),
         speculative_config=SimpleNamespace() if speculative else None,
-        attention_config=SimpleNamespace(hisparse_config=None, sparse_mla_shard_q=True),
-        # One rank, so the layer takes neither the ShardQ nor the DCP path.
+        attention_config=SimpleNamespace(hisparse_config=None),
+        # One rank, so the layer takes neither the attention PCP nor the DCP path.
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1,
             decode_context_parallel_size=1,

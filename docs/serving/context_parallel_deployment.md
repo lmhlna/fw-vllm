@@ -81,6 +81,44 @@ dimensions in compatible FlashAttention 3 or 4 configurations. Enable it with
 `--decode-context-parallel-size`, subject to the same tensor-parallel and KV-head
 constraints described above.
 
+### Parallelism Groups
+
+Append a group name to a parallelism flag to change how specific layers split work on the existing ranks. For example, `-tp 4 -dcp.indexer 4` shards the indexer's KV cache across four ranks while keeping the main KV cache replicated.
+
+| Example | What changes |
+| ------- | ------------ |
+| `-tp 4 -dcp 4 -dcp.indexer 1` | Shard the main KV cache and replicate the indexer's cache. |
+| `-tp 4 -dcp 2 -tp.q_proj 2` | Give each pair of DCP ranks the same query heads so they can skip gathering queries. |
+| `-tp 4 -pcp.attention 2` | Split sparse MLA prefill tokens across pairs of ranks. Each rank attends to twice as many heads. |
+| `-tp 4 -pcp.q_proj 4` | Split tokens before the query projection, skipping the query all-to-all. The output all-to-all remains. |
+
+`-qp` and `-kvp` are aliases for `-pcp` and `-dcp`. The server logs resolved group sizes at startup. Workers warn about unused TP and DCP overrides.
+
+#### Cache sharding and query replication
+
+The indexer inherits the attention layer's DCP size unless you pass `-dcp.indexer`. `-dcp.attention` sets the model's `-dcp`. All DCP sizes above 1 must match. Use indexer-only DCP to keep the main cache replicated with [HiSparse](../design/hisparse.md).
+
+The query projection has no KV cache of its own. Set `-tp.q_proj` to `tp_size / dcp_size` to replicate queries, or leave it at `tp_size` (required with model-wide PCP). For GQA this replicates the entire QKV projection (Helix) and requires `FLASH_ATTN` with Llama, Qwen3 or the Transformers modeling backend. DeepSeek-V2 and Dots3 support query replication for MLA.
+
+#### Sparse MLA prefill
+
+`-pcp.attention` must divide `tp_size` and requires model-wide PCP to be off. It defaults to `tp_size` when attention and the indexer have the same DCP size (1 or `tp_size`). Set `-pcp.attention 1` to disable it.
+
+The split applies to prefill steps of at least `sparse_mla_attention_pcp_min_tokens` tokens on FlashInfer and FlashAttention sparse MLA, and on ROCm for models that opt in. FlashMLA sparse requires a DeepSeek quantized KV cache and fewer than 32 query heads per TP rank. Look for `Sharding sparse MLA prefill` in the worker log to confirm which groups the backend enabled.
+
+On NVIDIA GPUs, DeepSeek-V3.2 and models sharing its attention layer (including GLM-5.3 with `GlmMoeDsaForCausalLM`) can start the split at `q_proj`. Each rank keeps a copy of the query weights and projects a contiguous shard of tokens. This can make causal indexer work less balanced.
+
+This requires `-pcp.q_proj` and `-pcp.attention` to equal `tp_size` with DCP and model-wide PCP off. The projection keeps its usual head layout with pipeline parallelism, LoRA, HiSparse or incompatible padding or graph capture.
+
+#### Migrating existing settings
+
+| Previous setting | Replacement at `-tp 4` |
+| ---------------- | ---------------------- |
+| `--dcp-q-replicate` or `VLLM_DCP_Q_REPLICATE=1` with `-dcp 2` | `-dcp 2 -tp.q_proj 2` |
+| `sparse_mla_shard_q=false` | `-pcp.attention 1` |
+| `sparse_mla_shard_q_mode=fuse_sp` | `-pcp.q_proj 4` |
+| `sparse_mla_shard_q_min_tokens` | `--attention-config.sparse_mla_attention_pcp_min_tokens` |
+
 ## Technical Discussions
 
 The main discussions happen in the `#sig-context-parallel` channel of [vLLM Slack](https://slack.vllm.ai/).
