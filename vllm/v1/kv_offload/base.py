@@ -143,13 +143,20 @@ class LookupResult(Enum):
 
 
 class StoreTrigger(Enum):
-    """Why the connector asks the manager to store the keys."""
+    """Why the connector asks the manager to store the keys.
+
+    Set with the store_trigger key of kv_connector_extra_config, by the
+    value of each trigger.
+    """
 
     # The chunks are complete. The eager store.
-    ON_COMPUTE = auto()
+    ON_COMPUTE = "on_compute"
     # The KV cache manager hands off a state block that is about to be reused.
     # The source is short-lived, so the store cannot be postponed.
-    ON_HANDOFF = auto()
+    ON_HANDOFF = "on_handoff"
+    # The block pool gives blocks of the chunks to new requests in this step.
+    # req_context is None, and the call can come after on_request_finished.
+    ON_OVERWRITE = "on_overwrite"
 
 
 class OffloadPolicy(Enum):
@@ -220,7 +227,8 @@ class CompletedTransfer:
     """A store or load job that every worker has finished."""
 
     keys: Collection[OffloadKey]
-    req_context: ReqContext
+    # None for a store that belongs to no request (StoreTrigger.ON_OVERWRITE).
+    req_context: ReqContext | None
     # The trigger given to prepare_store(), or None for a load.
     trigger: StoreTrigger | None
     # False if a worker reported the job as failed.
@@ -439,7 +447,7 @@ class OffloadingManager(ABC):
     def prepare_store(
         self,
         keys: Collection[OffloadKey],
-        req_context: ReqContext,
+        req_context: ReqContext | None,
         *,
         trigger: StoreTrigger,
         drain: bool = False,
@@ -450,7 +458,8 @@ class OffloadingManager(ABC):
 
         Args:
             keys: the keys identifying the blocks.
-            req_context: per-request context (e.g. kv_transfer_params).
+            req_context: per-request context (e.g. kv_transfer_params), or
+                None for StoreTrigger.ON_OVERWRITE.
             trigger: why the connector asks for the store.
             drain: whether the store continues a finished request's tail. A
                 manager that evicts should not evict the request's own chunks
@@ -810,10 +819,49 @@ class OffloadingWorker(ABC):
         return
 
 
+def parse_store_trigger(
+    extra_config: Mapping[str, Any],
+    allowed: Collection[StoreTrigger],
+) -> tuple[StoreTrigger, ...]:
+    """Resolve the store_trigger key into the triggers that offload a chunk.
+
+    Args:
+        extra_config: kv_connector_extra_config of this connector.
+        allowed: the triggers that this tier can serve.
+
+    Returns:
+        The configured trigger as a one-item tuple.
+
+    Raises:
+        ValueError: on a name that `StoreTrigger` does not know, or on a
+            trigger that this tier cannot serve.
+
+    """
+    value = extra_config.get("store_trigger", StoreTrigger.ON_COMPUTE.value)
+    try:
+        trigger = StoreTrigger(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"store_trigger must be one of {[t.value for t in StoreTrigger]}, "
+            f"got {value!r}"
+        ) from exc
+    if trigger not in allowed:
+        raise ValueError(
+            f"store_trigger must be one of {[t.value for t in allowed]}, "
+            f"got {trigger.value}"
+        )
+    return (trigger,)
+
+
 class OffloadingSpec(ABC):
     """Spec for an offloading connector"""
 
     supports_canonical_layout: ClassVar[bool] = False
+    # The store triggers that this tier can serve. A subclass widens or
+    # narrows it; the scheduler makes one handler per trigger.
+    STORE_TRIGGERS_ALLOWED: ClassVar[tuple[StoreTrigger, ...]] = (
+        StoreTrigger.ON_COMPUTE,
+    )
 
     @classmethod
     def build_metric_definitions(
@@ -861,12 +909,14 @@ class OffloadingSpec(ABC):
         self.offload_prompt_only: bool = bool(
             self.extra_config.get("offload_prompt_only", True)
         )
-
         # Direction(s) in which this connector's managers may transfer data.
         # A read-only manager never accepts stores; a write-only manager never
         # serves loads.
         self.access_mode: OffloadAccessMode = OffloadAccessMode.from_config(
             self.extra_config.get("access_mode")
+        )
+        self.store_triggers = parse_store_trigger(
+            self.extra_config, self.STORE_TRIGGERS_ALLOWED
         )
 
         self.tokens_per_block = tuple(group.tokens_per_block for group in config.groups)

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import Any
+from typing import Any, ClassVar
 
 from typing_extensions import override
 
@@ -16,6 +16,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingMetricMetadata,
     OffloadingSpec,
     OffloadingWorker,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo, CPUOffloadingMetrics
@@ -51,6 +52,10 @@ def _all_workers_barrier() -> None:
 
 class CPUOffloadingSpec(OffloadingSpec):
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    STORE_TRIGGERS_ALLOWED: ClassVar[tuple[StoreTrigger, ...]] = (
+        StoreTrigger.ON_COMPUTE,
+        StoreTrigger.ON_OVERWRITE,
+    )
     SHARED_REGION_PER_RANK = True
 
     @classmethod
@@ -283,7 +288,9 @@ class CPUOffloadingSpec(OffloadingSpec):
     def get_manager(self) -> OffloadingManager:
         if not self._manager:
             self._manager = CPUOffloadingManager(
-                num_chunks=self.num_chunks, **self._cpu_manager_kwargs()
+                num_chunks=self.num_chunks,
+                store_triggers=self.store_triggers,
+                **self._cpu_manager_kwargs(),
             )
         return self._manager
 

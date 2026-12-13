@@ -54,7 +54,7 @@ Example out-of-tree tier configuration:
 
 import threading
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, ClassVar
 
 from typing_extensions import override
 
@@ -66,6 +66,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingHistogramMetadata,
     OffloadingManager,
     OffloadingMetricMetadata,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
@@ -357,6 +358,12 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         )
 
         return metrics
+
+    # The layout adds the handoff trigger when it needs one, so the config
+    # cannot name it. Only the eager trigger has multi-tier support.
+    STORE_TRIGGERS_ALLOWED: ClassVar[tuple[StoreTrigger, ...]] = (
+        StoreTrigger.ON_COMPUTE,
+    )
 
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
