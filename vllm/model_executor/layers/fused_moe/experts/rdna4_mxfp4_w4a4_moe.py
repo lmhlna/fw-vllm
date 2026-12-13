@@ -111,6 +111,27 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
                         RDNA4_MXFP4_DECODE_MAX_TOKENS,
                     )
 
+    def keep_constants(self, layer: torch.nn.Module, prefix: str = "_experts_") -> None:
+        # CUDA graphs captured after the first build replay its prefill
+        # kernels through weight reloads: refuse weights they cannot take.
+        name = prefix + "prefill_folds"
+        folds = (
+            (self._w13_fold_ref is not None, self._w2_fold_ref is not None)
+            if self.prefill_max_tokens
+            else None
+        )
+        first = getattr(layer, name, folds)
+        if first is not None and (
+            folds is None or any(f and not g for f, g in zip(first, folds))
+        ):
+            raise ValueError(
+                "These W4A4 MXFP4 MoE weights need other prefill kernels than "
+                f"the captured ones (W scales folded: {folds}, captured: "
+                f"{first}); restart vLLM to load them."
+            )
+        setattr(layer, name, first)
+        super().keep_constants(layer, prefix)
+
     @staticmethod
     def _supports_current_device() -> bool:
         if not current_platform.is_rocm():
