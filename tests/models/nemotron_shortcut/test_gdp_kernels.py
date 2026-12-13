@@ -15,6 +15,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
     NemotronShortcutGDPMixer,
     gdp_prefill,
+    gdp_state_dtype,
     missing_gdp_kernels,
 )
 from vllm.platforms import current_platform
@@ -37,12 +38,13 @@ def _forward_context(dist_init, workspace_init):
         yield
 
 
-def _mixer(heads: int) -> NemotronShortcutGDPMixer:
+def _mixer(heads: int, steps: int = 2) -> NemotronShortcutGDPMixer:
     config = make_config(
         gdp_num_heads=heads,
         gdp_num_groups=heads,
         gdp_head_dim=VALUE,
         gdp_key_head_dim=KEY,
+        gdp_num_householder=steps,
     )
     return build(lambda: NemotronShortcutGDPMixer(config, prefix="gdp"))
 
@@ -196,11 +198,14 @@ def test_ragged_verify_runs_without_sync_and_in_a_graph(drafts):
 
 
 @pytest.mark.parametrize("heads", [4, 24])
-@pytest.mark.parametrize("lengths", [(1,), (7, 130), (64, 1, 200)])
-def test_prefill_kernel_matches_recurrence(lengths, heads):
+@pytest.mark.parametrize(
+    "lengths,fp16",
+    [((1,), False), ((7, 130), False), ((64, 1, 200), False), ((1, 7, 0), True)],
+)
+def test_prefill_kernel_matches_recurrence(lengths, heads, fp16):
     """Prefill over packed sequences of different lengths, from initial
     states, with each token's Householder steps on dim 1."""
-    mixer = _mixer(heads)
+    mixer = _mixer(heads, steps=3 if fp16 else 2)
     device = mixer.A_log.device
     torch.manual_seed(7)
     heads, n, tokens = mixer.num_heads, mixer.num_householder, sum(lengths)
@@ -209,14 +214,50 @@ def test_prefill_kernel_matches_recurrence(lengths, heads):
     v = torch.randn(tokens, n, heads, VALUE, device=device, dtype=torch.bfloat16)
     a = torch.randn(tokens, heads, device=device, dtype=torch.bfloat16)
     b = torch.randn(tokens, n, heads, device=device, dtype=torch.bfloat16)
-    initial = torch.randn(len(lengths), heads, VALUE, KEY, device=device) * 0.1
-    starts = torch.tensor([0, *lengths], device=device).cumsum(0).to(torch.int32)
+    starts_cpu = torch.tensor([0, *lengths], device="cpu").cumsum(0, dtype=torch.int32)
+    starts = starts_cpu.to(device)
     decay = -mixer.A_log.float().exp() * F.softplus(a.float() + mixer.dt_bias)
-    out, last = gdp_prefill(
-        q, k, v, decay, b.float().sigmoid(), initial.clone(), starts
-    )
+    inputs = q, k, v, decay, b.float().sigmoid()
+    if fp16:
+        # A cached row, a new row with dirty storage, and padding.
+        conv, dtype = gdp_state_dtype(q.dtype, "bfloat16", "float16")
+        assert conv == q.dtype and dtype == torch.float16
+        read = torch.tensor([3, -1, -1], device=device, dtype=torch.int32)
+        write = torch.tensor([3, 1, -1], device=device, dtype=torch.int32)
+        backing = torch.randn(5, heads + 1, VALUE, KEY, device=device, dtype=dtype)
+        backing.mul_(0.1)
+        pool = backing[:, :heads]
+        original = backing.clone()
+        initial = pool[write[:2]].float()
+        initial[1].zero_()
+
+        def run():
+            return gdp_prefill(
+                *inputs, pool, starts, starts_cpu, slots=(read, write), philox_rounds=7
+            )
+
+        _, returned = run()
+        assert returned.data_ptr() == pool.data_ptr()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out, _ = run()
+        backing.copy_(original)
+        graph.replay()
+        first = pool.clone()
+        backing.copy_(original)
+        graph.replay()
+        for slot in (1, 3):
+            assert not torch.equal(first[slot], pool[slot])
+        assert torch.equal(backing[::2], original[::2])
+        assert torch.equal(backing[:, heads], original[:, heads])
+        last = pool[write[:2]].float()
+    else:
+        initial = torch.randn(len(lengths), heads, VALUE, KEY, device=device) * 0.1
+        out, last = gdp_prefill(*inputs, initial.clone(), starts, starts_cpu)
     expected = torch.empty(tokens, heads, VALUE, device=device)
-    for request, (start, stop) in enumerate(zip(starts[:-1], starts[1:])):
+    for request, (start, stop) in enumerate(zip(starts_cpu[:-1], starts_cpu[1:])):
+        if start == stop:
+            continue
         state = initial[request : request + 1].clone()
         for t in range(int(start), int(stop)):
             row = slice(t, t + 1)
