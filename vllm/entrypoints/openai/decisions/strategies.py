@@ -185,8 +185,8 @@ class ReadStrategy(ABC):
             allowed_media_domains=model_config.allowed_media_domains,
         )
 
-    def limits(self) -> DecisionLimits:
-        return DecisionLimits(max_questions=64, max_options=len(LABELS))
+    @abstractmethod
+    def limits(self) -> DecisionLimits: ...
 
     def render_state(self, state: Any) -> str:
         """The request's state as the model reads it."""
@@ -2915,7 +2915,6 @@ class KananaVDecideStrategy(ReadStrategy):
 class GLiNER2DecideStrategy(ReadStrategy):
     task = "token_classify"
     serves_pooling_decisions = True
-    # GLiNER2's word splitter: Python alphanumerics plus marks and joiners.
     _WORD = r"[\p{L}\p{N}\p{M}_\u200c\u200d]"
     WORDS = re.compile(
         r"(?:https?://|www\.)\S+|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}"
@@ -2943,6 +2942,12 @@ class GLiNER2DecideStrategy(ReadStrategy):
         self.max_length = context.engine_client.model_config.max_model_len
         self.max_chars = self.max_length * tokenizer.max_chars_per_token
 
+    def limits(self) -> DecisionLimits:
+        return DecisionLimits(max_questions=64, max_options=len(LABELS))
+
+    def num_requests(self, questions: list[Question], joint: bool = False) -> int:
+        return 1
+
     def _encode_questions(
         self, state: str, questions: list[Question], instructions: str | None
     ) -> tuple[list[int], list[int] | None]:
@@ -2950,12 +2955,11 @@ class GLiNER2DecideStrategy(ReadStrategy):
         words: list[str] = []
         label_words: set[int] = set()
         # Bound repeated schema text before materializing or tokenizing it.
-        remaining = (
-            self.max_chars - len(state) - len(questions) * len(instructions or "")
-        )
-        for question in questions:
-            remaining -= len(question.id) + len(question.instructions)
-            for option in question.options:
+        remaining = self.max_chars - len(state)
+        remaining -= len(questions) * len(instructions or "")
+        for q in questions:
+            remaining -= len(q.id) + len(q.instructions)
+            for option in q.options:
                 remaining -= len(option.name)
                 if option.description:
                     remaining -= len(option.name) + len(option.description)
@@ -2963,13 +2967,13 @@ class GLiNER2DecideStrategy(ReadStrategy):
                 raise StructuredDecisionError("GLiNER2.5 input exceeds max_model_len")
             if words:
                 words.append("[SEP_STRUCT]")
-            prompt = "\n".join(filter(None, (instructions, question.instructions)))
-            header = f"{question.id}: {prompt}" if prompt else question.id
-            for option in question.options:
+            prompt = "\n".join(filter(None, (instructions, q.instructions)))
+            header = f"{q.id}: {prompt}" if prompt else q.id
+            for option in q.options:
                 if option.description:
                     header += f" [DESCRIPTION] {option.name}: {option.description}"
             words.extend(("(", "[P]", header, "("))
-            for option in question.options:
+            for option in q.options:
                 label_words.add(len(words))
                 words.extend(("[L]", option.name))
             words.extend((")", ")"))
@@ -2986,9 +2990,6 @@ class GLiNER2DecideStrategy(ReadStrategy):
         markers = (i for i, token in enumerate(ids) if token == self.label_id)
         word_ids = encoded.word_ids()
         return ids, [row for row, i in enumerate(markers) if word_ids[i] in label_words]
-
-    def num_requests(self, questions: list[Question], joint: bool = False) -> int:
-        return 1
 
     async def read(
         self,
@@ -3011,12 +3012,11 @@ class GLiNER2DecideStrategy(ReadStrategy):
                 "or cache salts"
             )
         ids, label_rows = self._encode_questions(state, questions, instructions)
-        params = PoolingParams(
-            task="token_classify", step_tag_id=self.label_id, use_activation=False
-        )
         outputs = self.context.engine_client.encode(
             tokens_input(ids),
-            params,
+            PoolingParams(
+                task="token_classify", step_tag_id=self.label_id, use_activation=False
+            ),
             request_id,
             lora_request=lora_request,
             trace_headers=trace_headers,
@@ -3069,17 +3069,22 @@ def select_read_strategy(
     model_config: ModelConfig, supported_tasks: Sequence[SupportedTask]
 ) -> type[ReadStrategy]:
     """Raise ValueError when the model cannot serve structured decisions."""
-    strategy = READ_STRATEGIES.get(model_config.architecture)
+    architecture = model_config.architecture
+    if (
+        architecture == "TransformersForTokenClassification"
+        and model_config.architectures
+    ):
+        architecture = model_config.architectures[0]
+    strategy = READ_STRATEGIES.get(architecture)
     if strategy is None:
         raise ValueError(
             "The structured decisions API does not support "
-            f"{model_config.architecture}. Supported architectures: "
+            f"{architecture}. Supported architectures: "
             f"{sorted(READ_STRATEGIES)}"
         )
     if strategy.task not in supported_tasks:
         raise ValueError(
-            f"Structured decisions on {model_config.architecture} need the "
-            f"{strategy.task} task"
+            f"Structured decisions on {architecture} need the {strategy.task} task"
         )
     if strategy.task == "generate" and model_config.logprobs_mode not in LOGPROBS_MODES:
         raise ValueError(
