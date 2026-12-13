@@ -41,8 +41,8 @@ RDNA4_MXFP4_DECODE_MAX_TOKENS = 64
 
 
 def _kernel_layout(*tensors: torch.Tensor) -> bool:
-    """Whether the tensors are contiguous and 16-byte aligned, as the kernel
-    reads them."""
+    """Whether the tensors are contiguous and 16-byte aligned, as the kernels
+    read them."""
     return all(t.is_contiguous() and t.data_ptr() % 16 == 0 for t in tensors)
 
 
