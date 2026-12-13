@@ -172,6 +172,23 @@ def _canonical_block_sizes(
     return canonical_bytes_per_block
 
 
+def _copy_sizes(
+    layer_refs_per_group: list[list[CanonicalKVCacheRef]], canonical_layout: bool
+) -> list[int]:
+    """Payload sizes of the copy descriptors: the device page of each ref, or
+    each mapped fragment under the canonical layout."""
+    return [
+        size
+        for layer_refs in layer_refs_per_group
+        for ref in layer_refs
+        for size in (
+            [run.fragment_size for run in ref.mapping.runs]
+            if canonical_layout and ref.mapping is not None
+            else [ref.page_size_bytes]
+        )
+    ]
+
+
 # Bound registration size to avoid driver limits on large host allocations.
 MAX_HOST_REGISTER_CHUNK_BYTES = 64 * 1024**3
 # Amortize per-call overhead with the bytes not registered in each row.
@@ -844,6 +861,7 @@ class CPUOffloadingWorker(OffloadingWorker):
         page_sizes = [
             r.page_size_bytes for refs in kv_caches.group_data_refs for r in refs
         ]
+        copy_sizes = _copy_sizes(kv_caches.group_data_refs, canonical_layout)
 
         def make_handler(device_to_cpu: bool) -> SingleDirectionOffloadingHandler:
             return SingleDirectionOffloadingHandler(
@@ -856,6 +874,7 @@ class CPUOffloadingWorker(OffloadingWorker):
                     device_to_cpu=device_to_cpu,
                     host_memory_is_pinned=host_memory_is_pinned,
                     page_sizes=page_sizes,
+                    copy_sizes=copy_sizes,
                 ),
             )
 
