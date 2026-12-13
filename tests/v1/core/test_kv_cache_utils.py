@@ -889,103 +889,6 @@ def test_free_kv_cache_block_queue_get_all_free_blocks():
     assert queue.get_all_free_blocks() == blocks[1:2] + blocks[3:] + [block_to_remove]
 
 
-def test_free_kv_cache_block_queue_insert_before_cached():
-    """Middle-tier blocks sit after prepended blocks and before appended ones."""
-    blocks = [KVCacheBlock(block_id=i) for i in range(8)]
-    queue = FreeKVCacheBlockQueue(blocks[:2])  # [0, 1] (uncached)
-
-    # Inserting before any append places blocks at the tail without setting
-    # _cached_head, so subsequent appends still follow them.
-    queue.insert_before_cached([blocks[2]])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2]
-
-    queue.append_n([blocks[3], blocks[4]])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2, 3, 4]
-
-    # Repeated middle-tier inserts preserve FIFO order before _cached_head (3).
-    queue.insert_before_cached([blocks[5], blocks[6]])
-    queue.prepend_n([blocks[7]])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [
-        7,
-        0,
-        1,
-        2,
-        5,
-        6,
-        3,
-        4,
-    ]
-    assert queue.num_free_blocks == 8
-
-    # Removing _cached_head (3) advances it to 4.
-    queue.remove(blocks[3])
-    queue.insert_before_cached([blocks[3]])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [
-        7,
-        0,
-        1,
-        2,
-        5,
-        6,
-        3,
-        4,
-    ]
-
-    # Removing the last appended block (4) clears _cached_head to None.
-    queue.remove(blocks[4])
-    queue.append(blocks[4])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [
-        7,
-        0,
-        1,
-        2,
-        5,
-        6,
-        3,
-        4,
-    ]
-
-
-@pytest.mark.parametrize("pop_mode", ["popleft", "popleft_1", "popleft_n"])
-def test_free_kv_cache_block_queue_cached_head_across_pops(pop_mode):
-    """Popping past _cached_head updates it so later middle-tier inserts stay
-    ahead of remaining appended blocks (and clear it when drained)."""
-    blocks = [KVCacheBlock(block_id=i) for i in range(5)]
-    queue = FreeKVCacheBlockQueue([blocks[0]])
-    queue.append_n([blocks[1], blocks[2], blocks[3]])
-
-    if pop_mode == "popleft":
-        popped = [queue.popleft(), queue.popleft()]
-    elif pop_mode == "popleft_1":
-        popped = queue.popleft_n(1) + queue.popleft_n(1)
-    else:
-        popped = queue.popleft_n(2)
-    assert [b.block_id for b in popped] == [0, 1]
-
-    # Remaining queue is [2, 3] with _cached_head at 2.
-    queue.insert_before_cached([blocks[4]])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [4, 2, 3]
-
-    # Draining the queue clears _cached_head cleanly.
-    drained = queue.popleft_n(queue.num_free_blocks)
-    assert [b.block_id for b in drained] == [4, 2, 3]
-    queue.insert_before_cached([blocks[0]])
-    queue.append(blocks[1])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1]
-
-
-def test_free_kv_cache_block_queue_reset_cached_head():
-    blocks = [KVCacheBlock(block_id=i) for i in range(4)]
-    queue = FreeKVCacheBlockQueue([])
-    queue.append_n([blocks[0], blocks[1]])
-    queue.reset_cached_head()
-    # After reset, all existing blocks act as uncached; middle-tier inserts go
-    # after them and before new appends.
-    queue.insert_before_cached([blocks[2]])
-    queue.append(blocks[3])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2, 3]
-
-
 def test_generate_block_hash_extra_keys():
     request = make_request(
         request_id="0",
@@ -2446,57 +2349,17 @@ def test_hma_not_disabled_when_kv_events_enabled():
     )
 
 
-def test_resolve_block_hashes_gate():
-    # Resolve symbols through the module so they stay consistent with each other
-    # even after other tests reload ``kv_cache_utils``.
-    resolve_block_hashes = kv_cache_utils.resolve_block_hashes
-    BlockHashListWithBlockSize = kv_cache_utils.BlockHashListWithBlockSize
-    # Raw, hash_block_size-granularity hashes (contents are opaque here).
-    raw = [BlockHash(bytes([i])) for i in range(8)]
-
-    # block_size == hash_block_size: always reuse the raw hashes.
-    assert resolve_block_hashes(raw, 2, 2, alignment_tokens=2) is raw
-    assert (
-        resolve_block_hashes(
-            raw, 2, 2, supports_fine_grained_hash_lookup=True, alignment_tokens=2
-        )
-        is raw
-    )
-
-    # Fine-grained manager, partial hits ON (alignment_tokens == hash_block_size
-    # < block_size): keep raw hashes so the manager can scan at hash granularity.
-    assert (
-        resolve_block_hashes(
-            raw, 2, 4, supports_fine_grained_hash_lookup=True, alignment_tokens=2
-        )
-        is raw
-    )
-
-    # Fine-grained manager, partial hits OFF (alignment_tokens ==
-    # scheduler_block_size >= block_size): must fall back to a block-size view,
-    # exactly like the pre-refactor coordinator did.
-    off = resolve_block_hashes(
-        raw, 2, 4, supports_fine_grained_hash_lookup=True, alignment_tokens=4
-    )
-    assert isinstance(off, BlockHashListWithBlockSize)
-    assert off.scale_factor == 2
-
-    # Non-fine-grained manager (e.g. sliding window): always a block-size view
-    # when block_size != hash_block_size, regardless of alignment_tokens.
-    swa = resolve_block_hashes(
-        raw, 2, 4, supports_fine_grained_hash_lookup=False, alignment_tokens=2
-    )
-    assert isinstance(swa, BlockHashListWithBlockSize)
-    assert swa.scale_factor == 2
-
-
-def test_resolve_block_hashes_rejects_mismatched_view():
+def test_resolve_block_hashes():
     resolve_block_hashes = kv_cache_utils.resolve_block_hashes
     BlockHashListWithBlockSize = kv_cache_utils.BlockHashListWithBlockSize
     raw = [BlockHash(bytes([i])) for i in range(8)]
+
+    assert resolve_block_hashes(raw, 2, 2) is raw
+    view = resolve_block_hashes(raw, 2, 4)
+    assert isinstance(view, BlockHashListWithBlockSize)
+    assert list(view) == raw[1::2]
 
     # A view built at this block_size is returned as-is (idempotent).
-    view = BlockHashListWithBlockSize(raw, 2, 4)
     assert resolve_block_hashes(view, 2, 4) is view
 
     # A view built at a different block_size must fail loudly rather than be

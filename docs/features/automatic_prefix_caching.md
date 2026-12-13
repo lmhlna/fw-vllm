@@ -33,15 +33,17 @@ Choose a value that divides the block size of every prefix-cacheable KV cache gr
 
 ### Decode checkpoint alignment
 
-Under sparse retention, a finished request retains its latest decode checkpoint on the common block grid of all KV cache groups. With DCP, attention blocks are larger than Mamba blocks, so a follow-up turn resumes from that boundary and reprocesses at most one common block of old tokens.
+Under sparse retention, vLLM saves the last complete decode checkpoint before releasing a request's blocks. It excludes in-flight tokens and aligns the checkpoint to a block boundary shared by all cacheable groups. With DCP, for example, an attention block can span several Mamba blocks.
 
-### Superseded Mamba state eviction
+A follow-up turn can resume there only if every group has the state it needs, including the full sliding window. If any required block has already been recycled, lookup falls back to an earlier complete prefix.
 
-With prefix caching enabled, vLLM automatically deprioritizes superseded Mamba checkpoints in multi-turn workloads with no extra configuration:
+### Checkpoint eviction
 
-- **Eviction order**: `uncached -> deprioritized (FIFO) -> normal LRU cached`. Deprioritized blocks keep their prefix hashes while free blocks remain and are only evicted ahead of normal LRU-cached blocks under memory pressure.
-- **One-turn fallback protection**: when a finished request advances a conversation's cached Mamba tip, the immediate predecessor (`t-1`) stays in normal LRU to shield against small tail rollbacks (such as tool retries), while states two or more turns behind (`t-2` and older) are deprioritized.
-- **Shared-prefix protection**: shared-prefix junctions and multi-branch fork points keep normal LRU priority.
+Prefill checkpoints and the final decode checkpoint follow least recently used (LRU) order. When a request saves a newer decode checkpoint, its previous decode checkpoint moves to the front of the eviction queue unless another request has reused it. For example, if a request prefills 48 tokens and saves decode checkpoints at 64 and 80, only the checkpoint at 64 gets early eviction priority.
+
+Branch points are protected while multiple continuations share them. If only checkpoints of running requests remain, vLLM first reclaims their idle states, then those of the nearest branch points, whose continuations keep the shared history.
+
+vLLM uses free blocks before evicting cached prefixes. When it retires a checkpoint, blocks needed by other checkpoints remain available for reuse. Under pressure, it can also release a previous decode state retained for a future turn once the running request and any transfers no longer need it. See [Eviction of completed prefixes](../design/hybrid_kv_cache_manager.md#eviction-of-completed-prefixes).
 
 ### FlashInfer ReplaySSM
 
