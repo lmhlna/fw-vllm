@@ -199,6 +199,49 @@ def test_consecutive_ops_in_split():
     ] + ["output"]
 
 
+@pytest.mark.parametrize(
+    "write",
+    [
+        None,
+        lambda x: x.mul_(2),
+        lambda x: torch.ops.aten.add(x, 1, out=x),
+        lambda x: torch.nn.functional.relu(x, inplace=True),
+    ],
+    ids=["none", "inplace_method", "packet_out", "inplace_arg"],
+)
+def test_layout_copy_moved_to_consumer_subgraph(write):
+    """A reshape that copies a non-contiguous view and is only used after the
+    split runs in its user's subgraph, unless its input may be written first."""
+    captured_graph = None
+
+    def capturing_backend(gm: fx.GraphModule, example_inputs: list) -> fx.GraphModule:
+        nonlocal captured_graph
+        captured_graph = gm
+        return gm
+
+    def model_fn(x: torch.Tensor) -> torch.Tensor:
+        q, gate = x.view(4, 2, 8).chunk(2, dim=-1)
+        gate = gate.reshape(4, 8)
+        if write is not None:
+            write(x)
+        out = torch.empty_like(q)
+        torch.ops.silly.attention(q, q, q, out)
+        return out.view(4, 8) * gate.sigmoid()
+
+    torch.set_default_device(DEVICE_TYPE)
+    x = torch.randn(4, 16)
+    expected = model_fn(x.clone())
+    torch.compile(model_fn, backend=capturing_backend)(x.clone())
+    split_gm, split_items = split_graph(captured_graph, ["silly::attention"])
+
+    def has_reshape(item):
+        return any(node.target == "reshape" for node in item.graph.graph.nodes)
+
+    written = write is not None
+    assert [has_reshape(item) for item in split_items] == [written, False, not written]
+    torch.testing.assert_close(split_gm(x.clone())[0], expected)
+
+
 def _get_empty_nodes(split_item):
     return [
         node for node in split_item.graph.graph.nodes if _is_empty_allocation_node(node)
