@@ -68,7 +68,10 @@ def mxfp8_linear_as_bf16() -> bool:
         return False
     kernel_config = get_current_vllm_config().kernel_config
     overrides = kernel_config.linear_backend_per_quant or {}
-    return (overrides.get("mxfp8") or kernel_config.linear_backend) == "auto"
+    return (overrides.get("mxfp8") or kernel_config.linear_backend) in (
+        "auto",
+        "flashinfer",
+    )
 
 
 # Decode steps of at most this many rows run the MXFP8 linear layers on the
