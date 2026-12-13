@@ -197,6 +197,20 @@ def test_cpu_stored_event_carries_req_id_and_positions():
     assert stored.positions == [None]
 
 
+def test_cpu_stored_event_of_a_request_free_store_names_no_request():
+    manager = CPUOffloadingManager(num_chunks=2, enable_events=True)
+    keys = to_keys([1, 2])
+    assert (
+        manager.prepare_store(keys, None, trigger=StoreTrigger.ON_OVERWRITE) is not None
+    )
+    manager.complete_store(keys, None, trigger=StoreTrigger.ON_OVERWRITE)
+
+    [event] = manager.take_events()
+    assert not event.removed
+    assert event.req_id is None
+    assert event.positions is None
+
+
 def test_on_step_end_reports_the_stored_events_and_stats():
     manager = CPUOffloadingManager(num_chunks=2, enable_events=True)
     req_context = make_req_context("writer")
