@@ -190,10 +190,32 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
     def on_blocks_allocated(self, block_ids: Collection[int]) -> None:
         """Mark the blocks of this step that no request claimed as new data."""
         # A block of a group that is not offloaded, a block with no hash yet,
-        # or a copy destination gets new data. setdefault keeps the key that
-        # on_request_blocks_allocated recorded for the same block.
+        # gets new data. setdefault keeps the key that
+        # on_request_blocks_allocated recorded for the same block: a computed
+        # block holds the new chunk, and a copy destination holds a copy of
+        # the chunk of its owner.
         for bid in block_ids:
             self._allocated_block_keys.setdefault(bid, None)
+
+    @override
+    def on_blocks_zeroed(self, block_ids: Collection[int]) -> None:
+        """Drop the key of a zeroed block that already held its chunk."""
+        # The runner zeroes a new block of a mixed-precision cache. A block
+        # that already maps to the chunk its owner expects loses that data,
+        # so a later reuse must offer the chunk, not keep it. A block with no
+        # chunk yet is only being written for the first time.
+        for bid in block_ids:
+            if bid in self._overwrite_map.by_block:
+                self._allocated_block_keys[bid] = None
+
+    @override
+    def record_step_chunks(
+        self,
+        scheduler_output: SchedulerOutput,
+        req_states: Mapping[ReqId, RequestOffloadState],
+    ) -> None:
+        """Record this step's computed chunks, finished requests included."""
+        self._record_computed_chunks(scheduler_output, req_states)
 
     @override
     def build_store_jobs(
@@ -202,11 +224,7 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
         req_states: Mapping[ReqId, RequestOffloadState],
         sink: StoreJobSink,
     ) -> None:
-        """Record this step's chunks, then store the chunks it overwrites."""
-        # Record the computed chunks before the overwritten ones, so a request
-        # that finishes in this step can offer a chunk on a block that the
-        # pool gives out in the same step.
-        self._record_computed_chunks(scheduler_output, req_states)
+        """Store the chunks that this step overwrites."""
         self._build_overwrite_store_jobs(sink)
         self._allocated_block_keys = {}
 

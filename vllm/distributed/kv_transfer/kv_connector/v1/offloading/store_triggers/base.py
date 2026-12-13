@@ -189,6 +189,19 @@ class StoreTriggerHandler(ABC):
         """
         return
 
+    def on_blocks_zeroed(self, block_ids: Collection[int]) -> None:
+        """Receive the blocks that the runner zeroes in the current step.
+
+        Called once per step, after on_blocks_allocated() and before the
+        step's chunks are recorded.
+
+        Args:
+            block_ids: the zeroed block ids, without the null block. A
+                read-only snapshot: the scheduler keeps its own set.
+
+        """
+        return
+
     @abstractmethod
     def first_live_chunk_idx(
         self, req_status: RequestOffloadState, config_group_idx: int
@@ -208,6 +221,24 @@ class StoreTriggerHandler(ABC):
             the request.
 
         """
+
+    def record_step_chunks(
+        self,
+        scheduler_output: SchedulerOutput,
+        req_states: Mapping[ReqId, RequestOffloadState],
+    ) -> None:
+        """Record the chunks that this step completes.
+
+        Called before the scheduler drops the block ids that a reused block
+        made stale, so a handler can still read the tail of a finished
+        request.
+
+        Args:
+            scheduler_output: the output of the current scheduler step.
+            req_states: the state of each tracked request.
+
+        """
+        return
 
     @abstractmethod
     def build_store_jobs(

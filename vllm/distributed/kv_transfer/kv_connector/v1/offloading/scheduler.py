@@ -278,6 +278,9 @@ class OffloadingConnectorScheduler:
         # A scheduled forward, including a same-step sync load, also adds
         # every post-prefix block in its block table, including MTP reservations.
         self._current_batch_write_candidate_block_ids: set[int] = set()
+        # The blocks that the runner zeroes in this step. A zeroed block holds
+        # new data even when its owner expects the chunk that was there.
+        self._current_batch_zeroed_block_ids: set[int] = set()
         # if GPU prefix caching is enabled,
         # Track loaded chunks to avoid redundant loads.
         self._chunks_being_loaded: set[OffloadKey] | None = (
@@ -322,7 +325,7 @@ class OffloadingConnectorScheduler:
 
         self._store_handlers = StoreHandlerFactory.create_handlers(
             self.config,
-            self.manager.store_triggers,
+            self.config.store_triggers,
             self._events_tracker,
         )
 
@@ -1453,8 +1456,14 @@ class OffloadingConnectorScheduler:
             * self.config.blocks_per_chunk
         )
 
-    def _update_req_states(self, scheduler_output: SchedulerOutput) -> None:
-        """Update request states from the Scheduler's output."""
+    def _update_req_states(
+        self, scheduler_output: SchedulerOutput
+    ) -> dict[str, tuple[int, ...]]:
+        """Update request states from the Scheduler's output.
+
+        Returns the pre-extend length of each sliding window group, which
+        the drain check reads once the handlers record their chunks.
+        """
         # new_block_ids_end[req_id][i] = end of pre-existing block_ids for
         # the i-th sliding window group (before this step's extend).
         # Used to detect sliding window blocks that got re-allocated.
@@ -1500,8 +1509,11 @@ class OffloadingConnectorScheduler:
                     req_status, block_id_groups, start_block_idxs
                 )
 
-        self._current_batch_write_candidate_block_ids.update(
+        self._current_batch_zeroed_block_ids = {
             bid for bid in scheduler_output.new_block_ids_to_zero or () if bid != 0
+        }
+        self._current_batch_write_candidate_block_ids.update(
+            self._current_batch_zeroed_block_ids
         )
         for copy in scheduler_output.kv_cache_block_copies or ():
             self._current_batch_write_candidate_block_ids.add(copy.dst_block_id)
@@ -1510,6 +1522,14 @@ class OffloadingConnectorScheduler:
             for _, block_id in group_ckpts.values():
                 self._current_batch_write_candidate_block_ids.add(block_id)
 
+        return new_block_ids_end
+
+    def _drop_reused_drain_blocks(
+        self,
+        scheduler_output: SchedulerOutput,
+        new_block_ids_end: dict[str, tuple[int, ...]],
+    ) -> None:
+        """Zero the block ids of a drain that a write of this step reused."""
         # Zero out stale block_ids in pending-store positions.
         # A running request keeps its blocks, so only sliding window groups
         # can have stale entries (blocks freed by remove_skipped_blocks then
@@ -1688,7 +1708,19 @@ class OffloadingConnectorScheduler:
                 len(self._reset_fence),
                 _RESET_FENCE_WARN_S,
             )
-        self._update_req_states(scheduler_output)
+        new_block_ids_end = self._update_req_states(scheduler_output)
+        offers_stores = self._offloading_enabled and self.access_mode.can_write
+        write_candidates = frozenset(self._current_batch_write_candidate_block_ids)
+        zeroed = frozenset(self._current_batch_zeroed_block_ids)
+        for handler in self._store_handlers.values():
+            handler.on_blocks_allocated(write_candidates)
+            handler.on_blocks_zeroed(zeroed)
+        if offers_stores:
+            # Record this step's chunks before a reused block id is dropped,
+            # so a request that finishes can still offer its tail.
+            for handler in self._store_handlers.values():
+                handler.record_step_chunks(scheduler_output, self._req_status)
+        self._drop_reused_drain_blocks(scheduler_output, new_block_ids_end)
         schedule_end_context = ScheduleEndContext(
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
@@ -1726,13 +1758,8 @@ class OffloadingConnectorScheduler:
                 for jid in self._block_id_to_pending_jobs[bid]
             )
 
-        for handler in self._store_handlers.values():
-            handler.on_blocks_allocated(
-                frozenset(self._current_batch_write_candidate_block_ids)
-            )
-
         store_jobs: dict[int, TransferJob] = {}
-        if self._offloading_enabled and self.access_mode.can_write:
+        if offers_stores:
             # Chunks skipped while offloading was off are still offered:
             # stored indices have not moved. A manager that cannot write is
             # offered no chunks, so it issues no store, and no GPU block is
