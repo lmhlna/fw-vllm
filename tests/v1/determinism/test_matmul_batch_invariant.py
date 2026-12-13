@@ -353,3 +353,28 @@ def test_bmm_graph_replay_preserves_tile_invariance(dtype):
         actual = out.clone()
         eager = bmm_batch_invariant(x, weights)
         assert torch.equal(actual.contiguous().view(bit_dtype), eager.view(bit_dtype))
+
+
+@skip_unsupported
+def test_fp32_no_tf32_truncation():
+    """Verify FP32 bmm_batch_invariant and matmul_persistent preserve IEEE FP32."""
+    device = torch.device(DEVICE_TYPE)
+    pos = torch.arange(0, 32768, device=device, dtype=torch.float32)
+
+    out_bmm = bmm_batch_invariant(
+        torch.ones((1, 1, 1), device=device, dtype=torch.float32),
+        pos.view(1, 1, -1),
+    ).view(-1)
+    assert torch.equal(out_bmm, pos)
+
+    out_mm = matmul_persistent(
+        torch.ones((1, 1), device=device, dtype=torch.float32),
+        pos.view(1, -1),
+    ).view(-1)
+    assert torch.equal(out_mm, pos)
+
+    torch.manual_seed(0)
+    x = torch.randn((64, 4096), device=device, dtype=torch.float32)
+    w = torch.randn((4096, 128), device=device, dtype=torch.float32) * (4096**-0.5)
+    ref = (x.cpu() @ w.cpu()).to(device)
+    torch.testing.assert_close(matmul_persistent(x, w), ref, rtol=1e-4, atol=1e-4)
