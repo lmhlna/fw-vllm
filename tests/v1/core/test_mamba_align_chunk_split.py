@@ -1094,6 +1094,111 @@ def test_encoder_cap_keeps_the_alignment():
     assert chunks == [(0, 64), (64, 400)]
 
 
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_encoder_cache_pressure_with_alignment_does_not_deadlock(prefix_caching):
+    """Two adjacent images exceeding encoder_cache_size must not deadlock when
+    no alignment boundary falls between them."""
+    scheduler = _aligned_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=2048,
+        max_model_len=3072,
+        encoder_cache_size=2048,
+        prefix_caching=prefix_caching,
+    )
+    (req,) = create_requests(
+        num_requests=1,
+        num_tokens=2120,
+        block_size=64,
+        mm_positions=[
+            [
+                PlaceholderRange(offset=3, length=1056),
+                PlaceholderRange(offset=1061, length=1056),
+            ]
+        ],
+    )
+    (chunks,) = _prefill_chunks(scheduler, req)
+    expected = (
+        [(0, 1024), (1024, 1061), (1061, 1088), (1088, 2120)]
+        if prefix_caching
+        else [(0, 1024), (1024, 1061), (1061, 2120)]
+    )
+    assert chunks == expected
+    assert scheduler.encoder_cache_manager.num_freeable_slots == 2048
+
+
+def test_encoder_compute_budget_with_alignment_does_not_deadlock():
+    """Two adjacent images exceeding max_num_encoder_input_tokens inside the
+    first alignment window must still advance instead of stalling at 0."""
+    scheduler = _aligned_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=2048,
+        max_model_len=3072,
+        encoder_cache_size=8192,
+    )
+    (req,) = create_requests(
+        num_requests=1,
+        num_tokens=2100,
+        block_size=64,
+        mm_positions=[
+            [
+                PlaceholderRange(offset=3, length=32),
+                PlaceholderRange(offset=37, length=2032),
+            ]
+        ],
+    )
+    (chunks,) = _prefill_chunks(scheduler, req)
+    assert chunks == [(0, 37), (37, 2048), (2048, 2100)]
+
+
+def test_encoder_cap_keeps_alignment_when_cache_can_hold_both():
+    """When encoder cache fits both images and only step compute budget caps
+    the second image (alone or beside another request), chunks stay aligned."""
+    scheduler = _aligned_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=2048,
+        max_model_len=3072,
+        encoder_cache_size=4096,
+    )
+    (req,) = create_requests(
+        num_requests=1,
+        num_tokens=2120,
+        block_size=64,
+        mm_positions=[
+            [
+                PlaceholderRange(offset=3, length=1056),
+                PlaceholderRange(offset=1061, length=1056),
+            ]
+        ],
+    )
+    (chunks,) = _prefill_chunks(scheduler, req)
+    assert chunks == [(0, 1024), (1024, 2120)]
+
+    scheduler_batched = _aligned_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=2048,
+        max_model_len=3072,
+        encoder_cache_size=4096,
+    )
+    other, target = create_requests(
+        num_requests=2,
+        num_tokens=2120,
+        block_size=64,
+        req_ids=["other", "target"],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=0, length=500),
+                PlaceholderRange(offset=1060, length=1050),
+            ],
+            [
+                PlaceholderRange(offset=3, length=1056),
+                PlaceholderRange(offset=1061, length=1056),
+            ],
+        ],
+    )
+    _, target_chunks = _prefill_chunks(scheduler_batched, other, target)
+    assert target_chunks == [(0, 1024), (1024, 2120)]
+
+
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
