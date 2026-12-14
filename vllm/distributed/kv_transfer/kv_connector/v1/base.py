@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.config.kv_transfer import KVTransferConfig
     from vllm.distributed.kv_events import KVCacheEvent, KVConnectorKVEvents
+    from vllm.distributed.kv_transfer.kv_checksum.worker import KVChecksumWorker
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
         KVConnectorPromMetrics,
         KVConnectorStats,
@@ -70,6 +71,9 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
+
+# Failed store load and its mismatching block positions per KV cache group.
+KVChecksumHandler = Callable[["Request", dict[int, list[int]]], None]
 
 # s_tensor_list, d_tensor_list, s_indices, d_indices, direction
 CopyBlocksOp = Callable[
@@ -400,6 +404,11 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def set_kv_checksum_worker(self, kv_checksum_worker: "KVChecksumWorker") -> None:
+        """Called before cache registration so stores can register the per-block
+        checksum buffer with their KV (see `KVChecksumWorker.init_block_checksums`)."""
+        return
+
     def on_kv_cache_ready(self) -> None:
         """Finish deferred registration after final KV sizing.
 
@@ -701,6 +710,16 @@ class KVConnectorBase_V1(ABC):
         if num_external_tokens == 0:
             return {}
         return {self._cache_hit_source: num_external_tokens}
+
+    def get_kv_checksum_handler(self, request: "Request") -> KVChecksumHandler | None:
+        """Return the invalidation handler if this load brings back checksums
+        stored with each full prefix-cache block. Called after selecting the
+        load source and before `update_state_after_alloc`.
+
+        On a mismatch the scheduler fails the load as usual and passes the
+        handler the request and the bad block positions per KV cache group.
+        """
+        return None
 
     @abstractmethod
     def update_state_after_alloc(

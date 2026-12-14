@@ -15,6 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     CopyBlocksOp,
+    KVChecksumHandler,
     KVConnectorBase_V1,
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
@@ -43,6 +44,7 @@ from vllm.v1.outputs import KVConnectorOutput
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
+    from vllm.distributed.kv_transfer.kv_checksum.worker import KVChecksumWorker
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -212,9 +214,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         if not connectors_config:
             return False
         for conn_config in connectors_config:
-            child_config = KVTransferConfig(
-                **{"engine_id": kv_transfer_config.engine_id, **conn_config}
-            )
+            child_config = cls._build_child_config(kv_transfer_config, conn_config)
             if not KVConnectorFactory.supports_hma_config(child_config):
                 return False
         return True
@@ -295,9 +295,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         if not connectors_config:
             return False
         for conn_config in connectors_config:
-            child_config = KVTransferConfig(
-                **{"engine_id": kv_transfer_config.engine_id, **conn_config}
-            )
+            child_config = cls._build_child_config(kv_transfer_config, conn_config)
             connector_cls = KVConnectorFactory.get_connector_class(child_config)
             if not connector_cls.supports_lookahead_block_hashes(child_config):
                 return False
@@ -307,8 +305,15 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def _build_child_config(
         parent: "KVTransferConfig", child: dict[str, Any]
     ) -> "KVTransferConfig":
-        cfg: dict[str, Any] = {"engine_id": parent.engine_id, **child}
-        return KVTransferConfig(**cfg)
+        cfg: dict[str, Any] = {
+            "engine_id": parent.engine_id,
+            "enable_kv_checksum": parent.enable_kv_checksum,
+            **child,
+        }
+        config = KVTransferConfig(**cfg)
+        if config.enable_kv_checksum != parent.enable_kv_checksum:
+            raise ValueError("Set enable_kv_checksum on the parent MultiConnector")
+        return config
 
     @classmethod
     def kv_cache_access(cls, kv_transfer_config: "KVTransferConfig") -> KVCacheAccess:
@@ -387,6 +392,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 )
             )
         return ret
+
+    def set_kv_checksum_worker(self, kv_checksum_worker: "KVChecksumWorker") -> None:
+        for c in self._connectors:
+            c.set_kv_checksum_worker(kv_checksum_worker)
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         for c in self._connectors:
@@ -910,6 +919,21 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return self._connectors[chosen_connector].get_external_cache_hit_sources(
             request, num_external_tokens
         )
+
+    def get_kv_checksum_handler(self, request: "Request") -> KVChecksumHandler | None:
+        req_id = request.request_id
+        indices = (
+            self._load_plans[req_id].connector_indices
+            if self._range_load
+            else (self._requests_to_connector[req_id],)
+        )
+        for i in indices:
+            handler = self._connectors[i].get_kv_checksum_handler(request)
+            if handler is not None:
+                if len(indices) > 1:
+                    raise ValueError("KV checksums require a single load source")
+                return handler
+        return None
 
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int

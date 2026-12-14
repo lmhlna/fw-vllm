@@ -379,6 +379,21 @@ Set `tenant_id` in the Mooncake JSON config when different vLLM deployments shou
 
 Strict isolation requires a Mooncake master started with `--enable_multi_tenants=true` and a tenant quota policy that registers each tenant. Non-default `tenant_id` also requires a Mooncake version whose `MooncakeDistributedStore.setup()` accepts the `tenant_id` parameter. In `standalone-store` mode, start the external `mooncake_client` with the matching tenant id because that process owns the real store client.
 
+### KV Checksums
+
+Set `"enable_kv_checksum": true` in `--kv-transfer-config` to verify KV loaded from Mooncake Store.
+With `MultiConnector`, set it on the parent. The connector that supplies the hit determines how vLLM verifies the load.
+
+Each rank stores an eight-byte checksum with each block, bound to the block's prefix hash and the layers on that rank.
+Keys include `@kv_checksums_v1`, TP size, KV layout, and block size. The first load after enabling checksums misses entries written without them.
+
+If the KV differs, the block belongs to another prefix, or a worker's checksum report is incomplete, vLLM handles the load according to `kv_load_failure_policy`.
+For confirmed mismatches, vLLM also requests asynchronous removal of the affected keys on every rank. Removal is best effort.
+
+Store verification requires full-attention blocks, a matching hash block size, and rank-local keys.
+It is unavailable with partial hash hits, `store_tp_size`, `enable_store_tp_lcm`, `store_pp_size`, `custom_mem_pool`, or HiSparse.
+For unsupported store layouts, vLLM logs a warning at startup and leaves store loads unchecked.
+
 ## Environment Variables
 
 | Variable | Description | Default |

@@ -48,6 +48,7 @@ does not declare how to split counts as one head per TP shard, so only equal TP
 sizes can compare it.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -77,6 +78,8 @@ class KVChecksumBlocks:
     # Per KV cache group id, the position of the first block and the ids of the
     # blocks at consecutive positions from there.
     groups: dict[int, tuple[int, list[int]]]
+    # Recover the block tags from the checksums stored with the loaded KV.
+    offloaded: bool = False
 
 
 @dataclass
@@ -95,9 +98,9 @@ class KVChecksumGroup:
 
     # Position of the first row.
     start: int
-    # The replica key of each column.
+    # Per-replica columns for P/D, or no keys for rank-local store loads.
     replica_keys: list[ReplicaKey]
-    # ``(num_positions, len(replica_keys))`` uint64 partial checksums.
+    # uint64 partial checksums [positions, replicas], or recovered tags [positions].
     values: np.ndarray
 
 
@@ -137,3 +140,13 @@ def kv_checksum_enabled(vllm_config: "VllmConfig") -> bool:
     not support them."""
     kv_transfer_config = vllm_config.kv_transfer_config
     return kv_transfer_config is not None and kv_transfer_config.enable_kv_checksum
+
+
+def block_checksum_tags(block_hashes: Sequence[bytes], fingerprint: int) -> np.ndarray:
+    """The uint64 each block's offloaded checksum is XORed with, so that it
+    only matches the block it was stored for: its block hash and its group's
+    layers (`KVChecksumRecord.fingerprints`). Another TP or PP shard's KV
+    already checksums differently, as each worker weighs its own heads and
+    layers."""
+    tags = [int.from_bytes(h[:8], "little") for h in block_hashes]
+    return np.array(tags, dtype=np.uint64) ^ np.uint64(fingerprint)
