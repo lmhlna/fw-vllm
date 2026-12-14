@@ -157,8 +157,8 @@ def test_triton_experts_no_mul_activation(
 
     # Verify workspace shapes are correct for no_mul activation
     # workspace1 should handle activation_out_dim = N (not N//2)
-    assert ws1_shape == (m, topk, max(n, k)), (
-        f"workspace1 shape mismatch: expected {(m, topk, max(n, k))}, got {ws1_shape}"
+    assert ws1_shape == (m, topk, n), (
+        f"workspace1 shape mismatch: expected {(m, topk, n)}, got {ws1_shape}"
     )
     # workspace2 should handle max(N, K) for intermediate_cache1/cache3
     assert ws2_shape == (m, topk, max(n, k)), (
@@ -226,15 +226,16 @@ def test_workspace_shapes_no_mul_vs_gated():
 
     # For no_mul: activation_out_dim = N
     # For gated: activation_out_dim = N // 2
-    # workspace1 should use max(activation_out_dim, K)
+    # workspace1 only holds intermediate_cache2 (activation_out_dim);
+    # FusedMoEKernelModularImpl sizes common_workspace to max(ws1, output).
     activation_out_dim_no_mul = N
     activation_out_dim_gated = N // 2
 
-    assert ws1_no_mul[2] == max(activation_out_dim_no_mul, K), (
-        f"no_mul workspace1 last dim should be max({activation_out_dim_no_mul}, {K})"
+    assert ws1_no_mul[2] == activation_out_dim_no_mul, (
+        f"no_mul workspace1 last dim should be {activation_out_dim_no_mul}"
     )
-    assert ws1_gated[2] == max(activation_out_dim_gated, K), (
-        f"gated workspace1 last dim should be max({activation_out_dim_gated}, {K})"
+    assert ws1_gated[2] == activation_out_dim_gated, (
+        f"gated workspace1 last dim should be {activation_out_dim_gated}"
     )
 
     # Output shapes should be the same
@@ -261,3 +262,112 @@ def test_adjust_n_for_activation():
     assert experts.adjust_N_for_activation(N, MoEActivation.SILU_NO_MUL) == N
     assert experts.adjust_N_for_activation(N, MoEActivation.GELU_NO_MUL) == N
     assert experts.adjust_N_for_activation(N, MoEActivation.RELU2_NO_MUL) == N
+
+
+@torch.inference_mode()
+def test_modular_moe_workspace_shapes_and_allocate_buffers():
+    """Verify modular MoE workspace sizing via WorkspaceManager."""
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEQuantConfig,
+        int4_w4a16_moe_quant_config,
+        nvfp4_moe_quant_config,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
+        CutlassExpertsFp4,
+        CutlassExpertsMxfp4,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
+    from vllm.model_executor.layers.fused_moe.modular_kernel import (
+        FusedMoEKernelModularImpl,
+    )
+    from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
+        MoEPrepareAndFinalizeNoDPEPModular,
+    )
+    from vllm.v1.worker.workspace import (
+        current_workspace_manager,
+        init_workspace_manager,
+    )
+
+    device = torch.device(DEVICE)
+    dtype = torch.bfloat16
+    elem_bytes = torch.tensor([], dtype=dtype).element_size()
+    moe = make_dummy_moe_config(
+        num_experts=16, experts_per_token=8, hidden_dim=7168, intermediate_size=256
+    )
+    d = torch.empty(1, device=device)
+
+    def alloc(exp, m: int, n: int, k: int, topk: int, act: MoEActivation):
+        init_workspace_manager(device)
+        impl = FusedMoEKernelModularImpl(MoEPrepareAndFinalizeNoDPEPModular(), exp)
+        ws13, ws2, out, _ = impl._allocate_buffers(
+            M_full=m,
+            M_chunk=m,
+            N=n,
+            K=k,
+            top_k=topk,
+            global_num_experts=16,
+            local_num_experts=16,
+            expert_tokens_meta=None,
+            activation=act,
+            out_dtype=dtype,
+            device=device,
+        )
+        wm = sum(
+            t.nbytes
+            for t in current_workspace_manager()._current_workspaces
+            if t is not None
+        )
+        return ws13.shape, ws2.shape, out.shape, wm
+
+    silu, no_mul = MoEActivation.SILU, MoEActivation.SILU_NO_MUL
+    triton = TritonExperts(moe_config=moe, quant_config=FUSED_MOE_UNQUANTIZED_CONFIG)
+    expected_wm = (max(1024 * 8 * 256, 1024 * 7168) + 1024 * 8 * 7168) * elem_bytes
+    assert alloc(triton, 1024, 512, 7168, 8, silu) == (
+        (1024, 8, 256),
+        (1024, 8, 7168),
+        (1024, 7168),
+        expected_wm,
+    )
+    assert alloc(triton, 64, 512, 7168, 8, no_mul)[0] == (64, 8, 512)
+    assert alloc(triton, 0, 512, 7168, 8, silu)[:3] == (
+        (0, 8, 256),
+        (0, 8, 7168),
+        (0, 7168),
+    )
+
+    marlin = MarlinExperts(
+        moe_config=moe,
+        quant_config=int4_w4a16_moe_quant_config(w1_scale=d, w2_scale=d),
+    )
+    assert alloc(marlin, 1024, 256, 7168, 8, silu) == (
+        (1024 * 8, 256),
+        (1024 * 8 * 7168,),
+        (1024, 7168),
+        expected_wm,
+    )
+    assert alloc(marlin, 64, 512, 256, 4, no_mul)[:2] == (
+        (64 * 4, 512),
+        (64 * 4 * 512,),
+    )
+    assert alloc(marlin, 0, 256, 7168, 8, silu)[:3] == ((0, 256), (0,), (0, 7168))
+
+    def fp4(c: float | None = None) -> FusedMoEQuantConfig:
+        return nvfp4_moe_quant_config(d, d, d, d, d, d, gemm1_clamp_limit=c)
+
+    def mxfp4(c: float | None = None) -> FusedMoEQuantConfig:
+        return FusedMoEQuantConfig.make(
+            "mxfp4", w1_scale=d, w2_scale=d, gemm1_clamp_limit=c
+        )
+
+    for cls, cfg in ((CutlassExpertsFp4, fp4), (CutlassExpertsMxfp4, mxfp4)):
+        exp = cls(moe_config=moe, quant_config=cfg(None))
+        clamped = cls(moe_config=moe, quant_config=cfg(7.0))
+        assert alloc(exp, 64, 3072, 4096, 8, silu) == (
+            (64 * 8, 4096),
+            (0,),
+            (64, 4096),
+            64 * 8 * 4096 * elem_bytes,
+        )
+        assert alloc(exp, 64, 1536, 4096, 8, no_mul)[1] == (64 * 8, 1536)
+        assert alloc(clamped, 64, 3072, 4096, 8, silu)[1] == (64 * 8, 1536)
+        assert alloc(exp, 0, 3072, 4096, 8, silu)[:3] == ((0, 4096), (0,), (0, 4096))
