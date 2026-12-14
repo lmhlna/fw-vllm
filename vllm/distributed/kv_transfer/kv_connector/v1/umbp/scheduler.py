@@ -15,6 +15,7 @@ from typing import Any, cast
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import BlockRemoved, BlockStored, KVCacheEvent
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVLoadRange
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -718,6 +719,36 @@ class UMBPStoreConnectorScheduler:
 
     def _reset_lookup_coordinator(self) -> None:
         self._lookup_pool.clear_lookup()
+
+    @property
+    def supports_load_range(self) -> bool:
+        groups = self.kv_cache_config.kv_cache_groups
+        return (
+            self.enable_lookup
+            and self.kv_cache_config.prefix_cacheable_group_ids == (0,)
+            and len(groups) == 1
+            and issubclass(groups[0].manager_cls, FullAttentionManager)
+        )
+
+    def update_state_after_alloc_for_range(
+        self, request: Request, blocks: KVCacheBlocks, load_range: KVLoadRange
+    ) -> None:
+        """Load only the part of the lookup hit inside `load_range`."""
+        if load_range.num_tokens:
+            spec = self._load_specs[request.request_id]
+            end, block_size = load_range.end_token, self.group_block_sizes[0]
+            # A shortened hit keeps whole blocks only.
+            end_block = (
+                cdiv(end, block_size)
+                if end == spec.external_tokens
+                else end // block_size
+            )
+            self._load_specs[request.request_id] = LoadSpec(
+                load_range.start_token,
+                end,
+                tuple(h[:end_block] for h in spec.block_hashes_by_group),
+            )
+        self.update_state_after_alloc(request, blocks, load_range.num_tokens)
 
     def update_state_after_alloc(
         self,
