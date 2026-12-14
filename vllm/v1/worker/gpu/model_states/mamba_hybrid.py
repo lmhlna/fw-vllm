@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,6 +10,7 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.layers.mamba.abstract import MambaStateHook
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -30,6 +31,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
 from vllm.v1.worker.mamba_utils import (
     MambaSpecDecodeGPUContext,
+    PrefixCachePublish,
     get_mamba_groups,
     preprocess_mamba_align_fused_kernel,
     validate_mamba_state_copy_funcs,
@@ -83,6 +85,8 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
 class MambaHybridModelState(DefaultModelState):
     """Model state for hybrid attention + Mamba / linear-attention models."""
 
+    _state_hooks: Sequence[MambaStateHook] = ()
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -115,6 +119,16 @@ class MambaHybridModelState(DefaultModelState):
         self.recoverssm = (
             RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
         )
+        # Model-owned recurrent-state bookkeeping: each distinct `state_hook`
+        # of the model's layers. It gets each step's sampled counts and, with
+        # prefix caching, moves its layers' states between blocks itself; the
+        # generic align copies skip them.
+        hooks: dict[int, MambaStateHook] = {}
+        for layer in vllm_config.compilation_config.static_forward_context.values():
+            hook = getattr(layer, "state_hook", None)
+            if hook is not None:
+                hooks[id(hook)] = hook
+        self._state_hooks = list(hooks.values())
         if self.prefix_caching or self._use_replayssm_trackers:
             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
             self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
@@ -147,6 +161,11 @@ class MambaHybridModelState(DefaultModelState):
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
     ) -> None:
+        for hook in self._state_hooks:
+            hook.initialize_kv_cache(kv_cache_config)
+        # Every group's batch-ordered table, which the hooks' prefix-cache
+        # publish reads after sampling, as Mamba-2's ReplaySSM postprocess does.
+        self._input_block_tables = tuple(block_tables.input_block_tables)
         if self.cache_config.use_replayssm:
             assign_replayssm_decode_planners(
                 kv_cache_config,
@@ -194,7 +213,8 @@ class MambaHybridModelState(DefaultModelState):
         """Prepare each request's Mamba slot before the forward.
 
         Copy from the worker's previous live column to its actual new column.
-        Dummy runs skip this.
+        A model's state hooks move their layers' states themselves. Dummy runs
+        skip this.
         """
         if not self.prefix_caching:
             return
@@ -223,6 +243,14 @@ class MambaHybridModelState(DefaultModelState):
             MAMBA_BLOCK_SIZE=ctx.block_size,
         )
 
+        for hook in self._state_hooks:
+            hook.migrate(
+                input_batch.idx_mapping,
+                src_cols=self._mamba_src_col_gpu,
+                dst_cols=self._mamba_state_idx_gpu,
+                block_tables=block_tables,
+                num_rows=num_reqs,
+            )
         ctx.run_fused_precopy(
             num_reqs,
             self._mamba_state_idx_gpu,
@@ -413,6 +441,11 @@ class MambaHybridModelState(DefaultModelState):
                     max(num_sampled, 1),
                 )
 
+        if self._state_hooks and num_reqs and not isinstance(num_sampled, int):
+            publish = self._prefix_cache_publish(idx_mapping, num_computed_tokens)
+            for hook in self._state_hooks:
+                hook.commit_sampled(num_sampled, num_reqs, publish=publish)
+
         if self.recoverssm is not None:
             self.recoverssm.commit_step(
                 num_sampled,
@@ -445,6 +478,23 @@ class MambaHybridModelState(DefaultModelState):
         self._publish_replayssm_trackers(
             idx_mapping,
             num_computed_tokens,
+        )
+
+    def _prefix_cache_publish(
+        self, idx_mapping: torch.Tensor, num_computed_tokens: torch.Tensor | None
+    ) -> PrefixCachePublish | None:
+        """The step's block boundaries for the state hooks to save states at,
+        with prefix caching."""
+        if not self.prefix_caching or num_computed_tokens is None:
+            return None
+        ctx = self._mamba_ctx
+        assert ctx is not None
+        return PrefixCachePublish(
+            idx_mapping=idx_mapping,
+            num_computed_tokens=num_computed_tokens,
+            live_cols=self._mamba_state_idx_gpu,
+            block_tables=self._input_block_tables,
+            block_size=ctx.block_size,
         )
 
     def _publish_replayssm_trackers(
