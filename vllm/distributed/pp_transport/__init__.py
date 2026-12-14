@@ -183,29 +183,29 @@ class PPBroadcast(ABC):
 
 
 class NcclBroadcast(PPBroadcast):
-    """`PPBroadcast` over a device process group."""
+    """`PPBroadcast` over the PP broadcast group."""
 
-    def __init__(
-        self,
-        group: torch.distributed.ProcessGroup,
-        src: int,
-        specs: dict[str, BroadcastSpec],
-        device: torch.device,
-    ) -> None:
-        self.group, self.src, self.device = group, src, device
+    def __init__(self, specs: dict[str, BroadcastSpec], device: torch.device) -> None:
+        self.device = device
         self.dtypes = {k: dtype for k, (dtype, _) in specs.items()}
 
     def send(self, tensors: dict[str, torch.Tensor]) -> None:
+        from vllm.distributed.parallel_state import get_pp_broadcast_group
+
+        group = get_pp_broadcast_group()
         for t in tensors.values():
-            torch.distributed.broadcast(t.contiguous(), src=self.src, group=self.group)
+            group.broadcast(t.contiguous(), src=group.world_size - 1)
 
     def recv(self, shapes: dict[str, tuple[int, ...]]) -> dict[str, torch.Tensor]:
+        from vllm.distributed.parallel_state import get_pp_broadcast_group
+
+        group = get_pp_broadcast_group()
         out = {
             k: torch.empty(shape, dtype=self.dtypes[k], device=self.device)
             for k, shape in shapes.items()
         }
         for t in out.values():
-            torch.distributed.broadcast(t, src=self.src, group=self.group)
+            group.broadcast(t, src=group.world_size - 1)
         return out
 
 

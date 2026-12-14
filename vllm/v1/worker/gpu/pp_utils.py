@@ -76,9 +76,9 @@ class PPHandler:
     consumed at step T+pp_size via `get_prev_sampled_outputs`.
 
     The broadcasts (`broadcast_specs`) use the PP transport when it carries
-    them, and otherwise a dedicated NCCL communicator (sibling of the PP
-    `device_group`), so they do not serialize on the wire with the
-    inter-stage hidden-state p2p ops.
+    them, and otherwise the PP broadcast group (`get_pp_broadcast_group`), so
+    they do not serialize on the wire with the inter-stage hidden-state p2p
+    ops.
 
     With NCCL broadcasts, non-last ranks post step T's receive at the end of
     step T+pp_size-1, not after step T's forward, where it would hold a CU
@@ -93,7 +93,6 @@ class PPHandler:
         self, max_num_reqs: int, num_speculative_steps: int, device: torch.device
     ):
         self.is_last_rank = get_pp_group().is_last_rank
-        self.last_rank = get_pp_group().last_rank
         self.max_sample_len = num_speculative_steps + 1
         self.num_speculative_steps = num_speculative_steps
         self.device = device
@@ -129,9 +128,8 @@ class PPHandler:
             self.broadcast_specs["drafts"] = {
                 "drafts": (torch.int64, n * num_speculative_steps)
             }
-        group = get_pp_group().make_sibling_device_group(group_desc="pp_broadcast")
         self.broadcasts: dict[str, PPBroadcast] = {
-            name: NcclBroadcast(group, self.last_rank, specs, device)
+            name: NcclBroadcast(specs, device)
             for name, specs in self.broadcast_specs.items()
         }
         # Whether sampled tokens were broadcast this step.
