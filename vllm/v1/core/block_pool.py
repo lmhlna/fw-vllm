@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any
+from typing import Any, Protocol
 
 from vllm.distributed.kv_events import (
     MEDIUM_GPU,
@@ -102,6 +102,19 @@ class BlockHashToBlockMap:
     def clear(self) -> None:
         self._cache.clear()
         self._dup_ids.clear()
+
+
+class CachedBlockLookup(Protocol):
+    """The cached blocks that prefix-cache hit searches read."""
+
+    hash_block_size: int
+    null_block: KVCacheBlock
+
+    def get_cached_block(
+        self, block_hash: BlockHash, kv_cache_group_ids: list[int]
+    ) -> list[KVCacheBlock] | None: ...
+
+    def is_block_unmaterialized(self, block: KVCacheBlock) -> bool: ...
 
 
 class BlockPool:

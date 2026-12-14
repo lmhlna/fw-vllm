@@ -11,18 +11,21 @@ import pytest
 import zmq
 
 from vllm.config import DeviceConfig, KVTransferConfig, VllmConfig
+from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKey
 from vllm.distributed.kv_transfer.kv_connector.utils import CircuitBreaker
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import worker
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
-    MooncakeLookupResult,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
-    encode_lookup_response,
+    encode_presence,
 )
+from vllm.v1.core.kv_cache_utils import BlockHash
 
 pytestmark = pytest.mark.cpu_test
 
 LOOKUP_TIMEOUT_S = 0.5
+HASHES = [BlockHash(bytes([i]) * 32) for i in range(2)]
+KEYS = [KVKey(0, 16 * i, 16 * (i + 1), HASHES[i]) for i in range(2)]
+# Answers for a 32-token hit, a 16-token hit and a miss.
+HIT_32, HIT_16, MISS = [True, True], [True, False], [False, False]
 
 
 @pytest.fixture
@@ -62,14 +65,20 @@ def lookup_service(
             context.term()
 
 
+def _lookup(
+    client: worker.LookupKeyClient, req_id: str, non_block: bool = False
+) -> list[bool] | None:
+    return client.lookup(req_id, KEYS, HASHES, non_block=non_block)
+
+
 def _resolve_lookup(
     client: worker.LookupKeyClient, req_id: str, mode: str
-) -> MooncakeLookupResult:
+) -> list[bool]:
     if mode == "prefetch":
-        assert client.prefetch(req_id, 128, [])
+        assert client.prefetch(req_id, KEYS, HASHES)
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        result = client.lookup(req_id, 128, [], non_block=mode != "blocking")
+        result = _lookup(client, req_id, non_block=mode != "blocking")
         if result is not None:
             return result
         threading.Event().wait(0.001)
@@ -88,9 +97,9 @@ def test_slow_lookup_returns_miss_and_recovers_without_stale_reply(
         try:
             peer.recv_multipart()
             assert release_reply.wait(10)
-            peer.send(encode_lookup_response(MooncakeLookupResult(32)))
+            peer.send(encode_presence(HIT_32))
             peer.recv_multipart()
-            peer.send(encode_lookup_response(MooncakeLookupResult(16)))
+            peer.send(encode_presence(HIT_16))
         except Exception as exc:
             errors.append(exc)
 
@@ -100,11 +109,11 @@ def test_slow_lookup_returns_miss_and_recovers_without_stale_reply(
         try:
             # The outer timeout also makes this test fail promptly on the base.
             result = requests.submit(_resolve_lookup, client, "slow", mode).result(5)
-            assert result.hit_length == 0
+            assert result == MISS
             assert client.circuit_breaker.is_open
-            result = client.lookup("skip", 128, [])
+            result = _lookup(client, "skip")
             assert result is not None
-            assert result.hit_length == 0
+            assert result == MISS
 
             # Recovery must ignore the abandoned request's 32-token reply.
             release_reply.set()
@@ -112,9 +121,9 @@ def test_slow_lookup_returns_miss_and_recovers_without_stale_reply(
             while client.circuit_breaker.is_open:
                 assert time.monotonic() < deadline
                 threading.Event().wait(0.001)
-            result = client.lookup("recovered", 128, [])
+            result = _lookup(client, "recovered")
             assert result is not None
-            assert result.hit_length == 16
+            assert result == HIT_16
             assert not client.circuit_breaker.is_open
         finally:
             release_reply.set()
@@ -133,7 +142,7 @@ def test_lookup_expiring_in_queue_returns_miss_without_failure(
     with ThreadPoolExecutor(max_workers=1) as requests:
         try:
             result = requests.submit(_resolve_lookup, client, "queued", mode).result(5)
-            assert result.hit_length == 0
+            assert result == MISS
             # The lookup never reached the store, so the breaker stays closed.
             assert not client.circuit_breaker.is_open
         finally:
@@ -188,9 +197,9 @@ def test_failed_lookup_counts_once_toward_threshold(
     client, _ = lookup_service
     # The bound peer sends no replies; each request times out once.
     for index in range(3):
-        result = client.lookup(f"failed-{index}", 128, [])
+        result = _lookup(client, f"failed-{index}")
         assert result is not None
-        assert result.hit_length == 0
+        assert result == MISS
         assert client.circuit_breaker.is_open == (index == 2)
 
 
@@ -203,20 +212,20 @@ def test_lookup_started_after_deadline_does_not_update_breaker(
     release_executor = threading.Event()
     client.executor.submit(release_executor.wait)
     try:
-        assert client.lookup("queued", 128, [], non_block=True) is None
+        assert _lookup(client, "queued", non_block=True) is None
         # Skip polling past the deadline so the lookup starts late, not cancelled.
         threading.Event().wait(LOOKUP_TIMEOUT_S + 0.1)
     finally:
         release_executor.set()
     client.executor.submit(lambda: None).result(timeout=5)
-    result = client.lookup("queued", 128, [], non_block=True)
+    result = _lookup(client, "queued", non_block=True)
     assert result is not None
-    assert result.hit_length == 0
+    assert result == MISS
     assert not client.circuit_breaker.is_open
     # Neither a failure nor a success: the earlier failure still counts.
-    result = client.lookup("failed", 128, [])
+    result = _lookup(client, "failed")
     assert result is not None
-    assert result.hit_length == 0
+    assert result == MISS
     assert client.circuit_breaker.is_open
 
 
@@ -228,21 +237,21 @@ def test_cached_hit_does_not_reset_newer_failures(
 
     def serve() -> None:
         peer.recv_multipart()
-        peer.send(encode_lookup_response(MooncakeLookupResult(16)))
+        peer.send(encode_presence(HIT_16))
 
     server = threading.Thread(target=serve)
     server.start()
     try:
-        assert _resolve_lookup(client, "cached", "async").hit_length == 16
+        assert _resolve_lookup(client, "cached", "async") == HIT_16
         for index in range(3):
-            result = client.lookup(f"failed-{index}", 128, [])
+            result = _lookup(client, f"failed-{index}")
             assert result is not None
-            assert result.hit_length == 0
+            assert result == MISS
             assert client.circuit_breaker.is_open == (index == 2)
             if index < 2:
-                result = client.lookup("cached", 128, [], non_block=True)
+                result = _lookup(client, "cached", non_block=True)
                 assert result is not None
-                assert result.hit_length == 16
+                assert result == HIT_16
     finally:
         server.join(10)
     assert not server.is_alive()

@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockPool, CachedBlockLookup
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -20,6 +20,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    PrefixLookupGroup,
     get_reusable_prefix_length,
     prefix_lookup_groups,
 )
@@ -87,6 +88,131 @@ def replay_boundaries(
         num_prompt_tokens, num_hash_lookahead_tokens=num_hash_lookahead_tokens
     )
     return resend, num_prompt_tokens
+
+
+def find_prefix_cache_hit(
+    lookup_groups: Sequence[PrefixLookupGroup],
+    block_pools: Sequence[CachedBlockLookup],
+    block_hashes: list[BlockHash],
+    max_cache_hit_length: int,
+    *,
+    alignment_tokens: int,
+    dcp_world_sizes: Sequence[int],
+    num_request_tokens: int | None = None,
+) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+    """Find the longest prefix hit of `lookup_groups` in their block pools, using
+    an iterative fixed-point algorithm.
+
+    Each attention type either accepts the current candidate length or
+    reduces it. If any type reduces the length, restart checks over all
+    types. This converges because length monotonically decreases and is
+    bounded below by 0.
+
+    `block_pools` and `dcp_world_sizes` hold each KV cache group's cached blocks
+    and DCP sharding; a pool is the group's own, or a view that also answers
+    for blocks held outside it. `lookup_groups` are ordered as
+    `prefix_lookup_groups` returns them.
+
+    Returns:
+        A tuple containing:
+            - A tuple of the cache hit blocks for each KV cache group.
+            - The number of tokens of the reconciled (combined) cache hit.
+            - `num_uncached_common_prefix_tokens`: a shared prefix that a
+              sparse-retention group has not cached yet (0 unless hybrid).
+
+    """
+    num_groups = len(dcp_world_sizes)
+    if num_request_tokens is None:
+        num_request_tokens = max_cache_hit_length + 1
+    hit_length = max_cache_hit_length
+    longest_hit_length = 0
+    hit_blocks_by_group: list[list[KVCacheBlock] | None] = [None] * num_groups
+
+    # Simple hybrid (1 full attn + 1 other): one iteration suffices.
+    # Full attn is always first if it exists.
+    is_simple_hybrid = len(lookup_groups) == 2 and issubclass(
+        lookup_groups[0].manager_cls, FullAttentionManager
+    )
+
+    while True:
+        curr_hit_length = hit_length
+
+        for manager_config, block_size, group_ids in lookup_groups:
+            manager_cls = manager_config.manager_cls
+            first_group_id = group_ids[0]
+            cached_blocks = hit_blocks_by_group[first_group_id]
+            if (
+                issubclass(manager_cls, FullAttentionManager)
+                and cached_blocks is not None
+            ):
+                # Full attention is downward-closed: we only need to look
+                # up cached blocks once; on subsequent iterations just trim
+                # to the (reduced) current hit length.
+                continue
+
+            hit_blocks, _new_hit_length = manager_cls.find_longest_cache_hit(
+                block_hashes=block_hashes,
+                max_length=curr_hit_length,
+                kv_cache_group_ids=group_ids,
+                block_pool=block_pools[first_group_id],
+                block_size=block_size,
+                manager_config=manager_config,
+                alignment_tokens=alignment_tokens,
+                dcp_world_size=dcp_world_sizes[first_group_id],
+                num_request_tokens=num_request_tokens,
+            )
+            curr_hit_length = _new_hit_length
+            for group_id, blocks in zip(group_ids, hit_blocks):
+                hit_blocks_by_group[group_id] = blocks
+
+            longest_hit_length = max(longest_hit_length, curr_hit_length)
+
+        if curr_hit_length >= hit_length:
+            break
+        hit_length = curr_hit_length
+        if is_simple_hybrid:
+            break
+
+    # Truncate every full-attention group (target and draft) blocks
+    # to final hit_length.
+    for group in lookup_groups:
+        if not issubclass(group.manager_cls, FullAttentionManager):
+            continue
+        if group.manager_cls.retains_longer_hit:
+            continue
+        group_block_size = group.block_size * dcp_world_sizes[group.group_ids[0]]
+        block_pool = block_pools[group.group_ids[0]]
+        num_blocks = cdiv(hit_length, group_block_size)
+        partial_hash = (
+            block_hashes[hit_length // block_pool.hash_block_size - 1]
+            if hit_length % group_block_size != 0
+            else None
+        )
+        for group_id in group.group_ids:
+            if (blks := hit_blocks_by_group[group_id]) is not None:
+                del blks[num_blocks:]
+                if (
+                    partial_hash is not None
+                    and blks
+                    and block_pool.is_block_unmaterialized(blks[-1])
+                ):
+                    # Full attention is downward-closed only for
+                    # materialized blocks: an unmaterialized block from
+                    # this step cannot back a pre-forward CoW. Fall back to
+                    # an already-materialized partial block at `hit_length`
+                    # if one is cached.
+                    cached = block_pool.get_cached_block(partial_hash, [group_id])
+                    if cached and not block_pool.is_block_unmaterialized(cached[0]):
+                        blks[-1] = cached[0]
+
+    # Uncached shared prefix detection: if any attn. group cached a longer
+    # prefix than the reconciled hit, it is an uncached common prefix across
+    # requests that a sparse-retention group hasn't cached yet.
+    num_uncached_common_prefix_tokens = longest_hit_length - hit_length
+    cache_hit_blocks = tuple(
+        blocks if blocks is not None else [] for blocks in hit_blocks_by_group
+    )
+    return cache_hit_blocks, hit_length, num_uncached_common_prefix_tokens
 
 
 class KVCacheCoordinator(ABC):
@@ -706,12 +832,6 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             "HybridKVCacheCoordinator requires at least one cacheable group."
         )
 
-        # Put full attention first: its efficient left-to-right scan provides
-        # a tighter initial bound, reducing work for subsequent groups.
-        self.attention_groups.sort(
-            key=lambda g: not issubclass(g.manager_cls, FullAttentionManager)
-        )
-
         # Dense reference group for per-group lookups (None when the model
         # has no full-attention layers): full attention is downward-closed,
         # so any group reporting a longer per-group hit implies the union of
@@ -737,121 +857,16 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
-        """Find the longest cache hit using an iterative fixed-point algorithm.
-
-        Each attention type either accepts the current candidate length or
-        reduces it. If any type reduces the length, restart checks over all
-        types. This converges because length monotonically decreases and is
-        bounded below by 0.
-
-        Args:
-            block_hashes: The block hashes of the request.
-            max_cache_hit_length: The maximum length of the cache hit.
-            num_request_tokens: The request length; see the base class.
-
-        Returns:
-            A tuple containing:
-                - A tuple of the cache hit blocks for each single type manager.
-                - The number of tokens of the reconciled (combined) cache hit.
-                - `num_uncached_common_prefix_tokens`: a shared prefix that a
-                  sparse-retention group has not cached yet (0 unless hybrid).
-
-        """
-        num_groups = len(self.kv_cache_config.kv_cache_groups)
-        if num_request_tokens is None:
-            num_request_tokens = max_cache_hit_length + 1
-        hit_length = max_cache_hit_length
-        longest_hit_length = 0
-        hit_blocks_by_group: list[list[KVCacheBlock] | None] = [None] * num_groups
-
-        # Simple hybrid (1 full attn + 1 other): one iteration suffices.
-        # Full attn is always first if it exists.
-        is_simple_hybrid = len(self.attention_groups) == 2 and issubclass(
-            self.attention_groups[0].manager_cls, FullAttentionManager
+        return find_prefix_cache_hit(
+            self.attention_groups,
+            # Read per search: HiSparse binds its host pool after construction.
+            [manager.block_pool for manager in self.single_type_managers],
+            block_hashes,
+            max_cache_hit_length,
+            alignment_tokens=self._cache_hit_alignment_tokens,
+            dcp_world_sizes=[m.dcp_world_size for m in self.single_type_managers],
+            num_request_tokens=num_request_tokens,
         )
-
-        while True:
-            curr_hit_length = hit_length
-
-            for manager_config, block_size, group_ids in self.attention_groups:
-                manager_cls = manager_config.manager_cls
-                first_group_id = group_ids[0]
-                cached_blocks = hit_blocks_by_group[first_group_id]
-                if (
-                    issubclass(manager_cls, FullAttentionManager)
-                    and cached_blocks is not None
-                ):
-                    # Full attention is downward-closed: we only need to look
-                    # up cached blocks once; on subsequent iterations just trim
-                    # to the (reduced) current hit length.
-                    continue
-
-                hit_blocks, _new_hit_length = manager_cls.find_longest_cache_hit(
-                    block_hashes=block_hashes,
-                    max_length=curr_hit_length,
-                    kv_cache_group_ids=group_ids,
-                    block_pool=self.single_type_managers[first_group_id].block_pool,
-                    block_size=block_size,
-                    manager_config=manager_config,
-                    alignment_tokens=self._cache_hit_alignment_tokens,
-                    dcp_world_size=self.single_type_managers[
-                        first_group_id
-                    ].dcp_world_size,
-                    num_request_tokens=num_request_tokens,
-                )
-                curr_hit_length = _new_hit_length
-                for group_id, blocks in zip(group_ids, hit_blocks):
-                    hit_blocks_by_group[group_id] = blocks
-
-                longest_hit_length = max(longest_hit_length, curr_hit_length)
-
-            if curr_hit_length >= hit_length:
-                break
-            hit_length = curr_hit_length
-            if is_simple_hybrid:
-                break
-
-        # Truncate every full-attention group (target and draft) blocks
-        # to final hit_length.
-        for group in self.attention_groups:
-            if not issubclass(group.manager_cls, FullAttentionManager):
-                continue
-            manager = self.single_type_managers[group.group_ids[0]]
-            if manager.retains_longer_hit:
-                continue
-            group_block_size = manager.block_size
-            num_blocks = cdiv(hit_length, group_block_size)
-            partial_hash = (
-                block_hashes[hit_length // self.hash_block_size - 1]
-                if hit_length % group_block_size != 0
-                else None
-            )
-            block_pool = manager.block_pool
-            for group_id in group.group_ids:
-                if (blks := hit_blocks_by_group[group_id]) is not None:
-                    del blks[num_blocks:]
-                    if (
-                        partial_hash is not None
-                        and blks
-                        and block_pool.is_block_unmaterialized(blks[-1])
-                    ):
-                        # Full attention is downward-closed only for
-                        # materialized blocks: an unmaterialized block from
-                        # this step cannot back a pre-forward CoW. Fall back to
-                        # an already-materialized partial block at `hit_length`
-                        # if one is cached.
-                        cached = block_pool.get_cached_block(partial_hash, [group_id])
-                        if cached and not block_pool.is_block_unmaterialized(cached[0]):
-                            blks[-1] = cached[0]
-
-        # Uncached shared prefix detection: if any attn. group cached a longer
-        # prefix than the reconciled hit, it is an uncached common prefix across
-        # requests that a sparse-retention group hasn't cached yet.
-        num_uncached_common_prefix_tokens = longest_hit_length - hit_length
-        cache_hit_blocks = tuple(
-            blocks if blocks is not None else [] for blocks in hit_blocks_by_group
-        )
-        return cache_hit_blocks, hit_length, num_uncached_common_prefix_tokens
 
     def find_longest_cache_hit_per_group(
         self,

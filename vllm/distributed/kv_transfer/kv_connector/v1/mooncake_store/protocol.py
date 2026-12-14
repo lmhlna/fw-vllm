@@ -9,16 +9,15 @@ Wire format (REQ/REP over IPC):
 
     Request: [msg_type: bytes] [payload_frames...]
 
-      msg_type == LOOKUP_MSG:
-          frame 1: num_tokens (u32 big-endian, 4 bytes); the worker derives
-                   the aligned lookup length
-          frame 2: hash_len (u16 big-endian, 2 bytes) — byte length of each
-                   fixed-size block hash (0 when there are no hashes)
-          frame 3: raw block hashes concatenated back-to-back (each hash_len
-                   bytes); the server splits on hash_len
-        Response: hit_length (u32 big-endian, first 4 bytes), followed by zero
-                  or more 8-byte tail-key boundaries. Each entry is group_id
-                  (u32), then boundary_tokens (u32).
+      msg_type == PRESENCE_MSG: which store keys exist in every rank namespace.
+          frame 1: mode, one of PRESENCE_MODES
+          frame 2: hash_len (u16 big-endian) — byte length of each block hash
+          frame 3: the request's block hashes, concatenated
+          frame 4: the keys, three u32 big-endian each: KV cache group id,
+                   start token, end token; the key's hash is the one ending
+                   at its end token
+        Response: [RESP_OK] followed by one byte per key (1 present, 0 not),
+                  or [RESP_ERR]
 
       msg_type == RESET_MSG:
           (no payload frames)
@@ -33,49 +32,46 @@ Mirrors the named-tag convention used by the NIXL connector (see
 `vllm/distributed/kv_transfer/kv_connector/v1/nixl/metadata.py`).
 """
 
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
-    MooncakeLookupResult,
-    TailKeyBoundary,
-)
+from collections.abc import Sequence
+
+import numpy as np
+
+from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKey
 
 # Request message-type tags. Frame 0 of every request.
-LOOKUP_MSG: bytes = b"lookup"
+PRESENCE_MSG: bytes = b"presence"
 RESET_MSG: bytes = b"reset"
 
-# Single-byte response status codes for admin commands.
+# Presence modes: a lookup that leases what it finds, a probe that leases
+# nothing, and a lease of keys about to be loaded.
+LOOKUP_MODE: bytes = b"lookup"
+PROBE_MODE: bytes = b"probe"
+LEASE_MODE: bytes = b"lease"
+PRESENCE_MODES = (LOOKUP_MODE, PROBE_MODE, LEASE_MODE)
+
+# Single-byte response status codes.
 RESP_OK: bytes = b"\x01"
 RESP_ERR: bytes = b"\x00"
 
-# group_id (u32), boundary_tokens (u32).
-TAIL_KEY_BOUNDARY_ENTRY_SIZE: int = 8
+_KEY_DTYPE = np.dtype(">u4")
 
 
-def encode_lookup_response(result: MooncakeLookupResult) -> bytes:
-    hit_length = result.hit_length.to_bytes(4, "big")
-    if not result.tail_key_boundaries:
-        return hit_length
-
-    payload = bytearray(hit_length)
-    for boundary in result.tail_key_boundaries:
-        payload.extend(boundary.group_id.to_bytes(4, "big"))
-        payload.extend(boundary.num_tokens.to_bytes(4, "big"))
-    return bytes(payload)
+def encode_keys(keys: Sequence[KVKey]) -> bytes:
+    return np.array(
+        [(key.group_id, key.start, key.end) for key in keys], dtype=_KEY_DTYPE
+    ).tobytes()
 
 
-def decode_lookup_response(payload: bytes) -> MooncakeLookupResult:
-    if len(payload) < 4 or (len(payload) - 4) % TAIL_KEY_BOUNDARY_ENTRY_SIZE:
-        raise ValueError("Invalid Mooncake lookup response")
+def decode_keys(payload: bytes | memoryview) -> np.ndarray:
+    """The (group id, start, end) rows of `encode_keys`."""
+    return np.frombuffer(payload, dtype=_KEY_DTYPE).reshape(-1, 3)
 
-    hit_length = int.from_bytes(payload[:4], "big")
-    if len(payload) == 4:
-        return MooncakeLookupResult(hit_length)
 
-    boundaries = []
-    for offset in range(4, len(payload), TAIL_KEY_BOUNDARY_ENTRY_SIZE):
-        boundaries.append(
-            TailKeyBoundary(
-                group_id=int.from_bytes(payload[offset : offset + 4], "big"),
-                num_tokens=int.from_bytes(payload[offset + 4 : offset + 8], "big"),
-            )
-        )
-    return MooncakeLookupResult(hit_length, tuple(boundaries))
+def encode_presence(present: Sequence[bool]) -> bytes:
+    return RESP_OK + bytes(present)
+
+
+def decode_presence(payload: bytes, num_keys: int) -> list[bool]:
+    if len(payload) != 1 + num_keys or payload[:1] != RESP_OK:
+        raise ValueError("Invalid Mooncake presence response")
+    return [bool(b) for b in payload[1:]]

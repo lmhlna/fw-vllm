@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockPool, CachedBlockLookup
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -74,6 +74,11 @@ class SingleTypeKVCacheManager(ABC):
     def config(cls, **params: Any) -> ManagerConfig:
         """This manager's policy with `Params(**params)`."""
         return ManagerConfig(cls, cls.Params(**params))
+
+    @classmethod
+    def external_hit_config(cls, config: ManagerConfig) -> ManagerConfig:
+        """The policy whose hit covers every block an external hit restores."""
+        return config
 
     @classmethod
     def layer_config(cls, spec: KVCacheSpec, **params: Any) -> KVCacheLayerConfig:
@@ -765,7 +770,7 @@ class SingleTypeKVCacheManager(ABC):
         block_hashes: BlockHashList,
         max_length: int,
         kv_cache_group_ids: list[int],
-        block_pool: BlockPool,
+        block_pool: CachedBlockLookup,
         block_size: int,
         manager_config: ManagerConfig,
         alignment_tokens: int,
@@ -901,7 +906,7 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         block_hashes: BlockHashList,
         max_length: int,
         kv_cache_group_ids: list[int],
-        block_pool: BlockPool,
+        block_pool: CachedBlockLookup,
         block_size: int,
         manager_config: ManagerConfig,
         alignment_tokens: int,
@@ -1115,6 +1120,19 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         return not (params.bounded_replay or params.rebuilt_by_replay)
 
     @classmethod
+    def external_hit_config(cls, config: ManagerConfig) -> ManagerConfig:
+        """An external hit allocates the re-prefill tail (`extra_retained_tokens`)
+        below the window, so its hit must cover those blocks too."""
+        params = config.params
+        assert isinstance(params, SlidingWindowManager.Params)
+        if not params.extra_retained_tokens:
+            return config
+        return config.replace_params(
+            sliding_window=params.sliding_window + params.extra_retained_tokens,
+            extra_retained_tokens=0,
+        )
+
+    @classmethod
     def prefix_replay_tokens(cls, config: ManagerConfig) -> int:
         params = config.params
         assert isinstance(params, SlidingWindowManager.Params)
@@ -1249,7 +1267,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         block_hashes: BlockHashList,
         max_length: int,
         kv_cache_group_ids: list[int],
-        block_pool: BlockPool,
+        block_pool: CachedBlockLookup,
         block_size: int,
         manager_config: ManagerConfig,
         alignment_tokens: int,
@@ -1559,7 +1577,7 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         block_hashes: BlockHashList,
         max_length: int,
         kv_cache_group_ids: list[int],
-        block_pool: BlockPool,
+        block_pool: CachedBlockLookup,
         block_size: int,
         manager_config: ManagerConfig,
         alignment_tokens: int,
@@ -1729,7 +1747,7 @@ class CircularBufferManager(SingleTypeKVCacheManager):
         block_hashes: BlockHashList,
         max_length: int,
         kv_cache_group_ids: list[int],
-        block_pool: BlockPool,
+        block_pool: CachedBlockLookup,
         block_size: int,
         manager_config: ManagerConfig,
         alignment_tokens: int,
@@ -1803,7 +1821,7 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
         block_hashes: BlockHashList,
         max_length: int,
         kv_cache_group_ids: list[int],
-        block_pool: BlockPool,
+        block_pool: CachedBlockLookup,
         block_size: int,
         manager_config: ManagerConfig,
         alignment_tokens: int,
@@ -2104,7 +2122,7 @@ class MambaManager(SingleTypeKVCacheManager):
         block_hashes: BlockHashList,
         max_length: int,
         kv_cache_group_ids: list[int],
-        block_pool: BlockPool,
+        block_pool: CachedBlockLookup,
         block_size: int,
         manager_config: ManagerConfig,
         alignment_tokens: int,
@@ -2979,7 +2997,7 @@ class CrossAttentionManager(SingleTypeKVCacheManager):
         block_hashes: BlockHashList,
         max_length: int,
         kv_cache_group_ids: list[int],
-        block_pool: BlockPool,
+        block_pool: CachedBlockLookup,
         block_size: int,
         manager_config: ManagerConfig,
         alignment_tokens: int,
@@ -3193,7 +3211,7 @@ class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
         block_hashes: BlockHashList,
         max_length: int,
         kv_cache_group_ids: list[int],
-        block_pool: BlockPool,
+        block_pool: CachedBlockLookup,
         block_size: int,
         manager_config: ManagerConfig,
         alignment_tokens: int,

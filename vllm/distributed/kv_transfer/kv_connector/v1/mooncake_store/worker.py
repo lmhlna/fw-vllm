@@ -19,7 +19,7 @@ import queue
 import socket
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -39,6 +39,8 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.distributed.kv_events import BlockStored
+from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKey
+from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadJob
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     CircuitBreaker,
     draft_layer_names,
@@ -52,17 +54,15 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_engine_regis
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import rdma_utils
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (  # noqa: E501
-    ExternalCachedBlockPool,
     MooncakeStoreCoordinator,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
     BlobBlockHashes,
     ChunkedTokenDatabase,
-    MooncakeLookupResult,
     MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
     ReqMeta,
-    TailKeyBoundary,
+    store_group_index,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (  # noqa: E501
     ATTENTION_STORE_LAYOUTS,
@@ -77,15 +77,18 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     TokenMajorStoreLayout,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
-    LOOKUP_MSG,
+    LEASE_MODE,
+    LOOKUP_MODE,
+    PRESENCE_MODES,
+    PRESENCE_MSG,
+    PROBE_MODE,
     RESET_MSG,
     RESP_ERR,
     RESP_OK,
-    decode_lookup_response,
-    encode_lookup_response,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.selective_lease import (  # noqa: E501
-    SelectiveLookupLease,
+    decode_keys,
+    decode_presence,
+    encode_keys,
+    encode_presence,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service import (
     MooncakeStoreService,
@@ -577,7 +580,7 @@ class KVTransferThread(threading.Thread):
                 req_id = getattr(request_data, "req_id", "<unknown>")
                 logger.exception("Error in %s (req=%s)", self.name, req_id)
 
-    def _handle_request(self, req_meta: Any):
+    def _handle_request(self, req_meta: Any, /):
         pass
 
     def _record_operation(
@@ -1320,14 +1323,13 @@ class KVCacheStoreRecvingThread(KVTransferThread):
     def __init__(
         self,
         store_service: MooncakeStoreService,
-        coord: MooncakeStoreCoordinator,
+        store_group_ids: Mapping[int, int],
         token_databases: list[ChunkedTokenDatabase],
         block_size: int,
         tp_rank: int,
         ready_event: threading.Event,
         disk_offload_buffer_budget_bytes: int | None = None,
         record_operation: Callable[..., None] | None = None,
-        group_participates: Sequence[bool] | None = None,
         is_hma_required: bool = False,
     ):
         super().__init__(
@@ -1339,11 +1341,6 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             name="KVCacheStoreRecvingThread",
             record_operation=record_operation,
             request_queue=store_service.load_queue,
-        )
-        self.group_participates = (
-            list(group_participates)
-            if group_participates is not None
-            else [True] * len(token_databases)
         )
         # _invalid_block_ids can be access by both the Worker and RecvingThread
         self._invalid_block_ids_lock = threading.Lock()
@@ -1360,7 +1357,8 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 disk_offload_buffer_budget_bytes
             )
         )
-        self.coord = coord
+        # KV cache group id -> index of its token database, if stored.
+        self.store_group_ids = store_group_ids
         self.store_service = store_service
 
     def _add_load_error_block_ids(self, block_ids: list[int]) -> None:
@@ -1390,77 +1388,56 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             self._invalid_block_ids.clear()
         return invalid_block_ids
 
-    def _handle_request(self, req_meta: ReqMeta):
+    def _handle_request(self, job: StoreLoadJob):
         try:
-            self._load_request(req_meta)
+            self._load_request(job)
         except Exception:
-            self._report_load_error(
-                req_meta.req_id,
-                [
-                    bid
-                    for group in req_meta.block_ids
-                    for bid in group
-                    if bid != NULL_BLOCK_ID
-                ],
-            )
-            logger.exception("Mooncake load failed for request %s", req_meta.req_id)
+            self._report_load_error(job.request_id, job.block_ids)
+            logger.exception("Mooncake load failed for request %s", job.request_id)
         finally:
-            self.set_finished_request(req_meta.req_id)
+            self.set_finished_request(job.request_id)
             self.request_queue.task_done()
 
-    def _load_request(self, req_meta: ReqMeta):
-        token_len = req_meta.load_spec.token_len  # type: ignore[union-attr]
-        req_id = req_meta.req_id
-        mask_num = (
-            req_meta.load_spec.vllm_cached_tokens  # type: ignore[union-attr]
-            // self.block_size
-            * self.block_size
-        )
-
-        # Skip chunks the consumer's per-group spec wouldn't populate
-        # locally (e.g. SWA pre-window) even if the producer stored them.
-        load_mask_per_group = self.coord.load_mask(req_meta.block_hashes, token_len)
-        tail_key_boundaries = {
-            boundary.group_id: boundary.num_tokens
-            for boundary in (
-                req_meta.load_spec.tail_key_boundaries  # type: ignore[union-attr]
-            )
-        }
+    def _load_request(self, job: StoreLoadJob):
+        req_id = job.request_id
+        # Each key's KV, as Store chunks keyed by the hash at the chunk's end.
+        chunks_per_group: list[list[tuple[int, int]]] = [
+            [] for _ in self.token_databases
+        ]
+        shards_per_group: list[list[StoreShardId]] = [[] for _ in self.token_databases]
+        block_tables: list[dict[int, int]] = [{} for _ in self.token_databases]
+        keys_per_group: list[list[str]] = [[] for _ in self.token_databases]
+        for key, block_id in zip(job.keys, job.block_ids, strict=True):
+            g_idx = self.store_group_ids.get(key.group_id)
+            if g_idx is None:
+                continue
+            db = self.token_databases[g_idx]
+            block_tables[g_idx][key.start // db.store_layout.block_size] = block_id
+            for start, end, block_hash in db.process_tokens(
+                key.end, job.block_hashes, key.start
+            ):
+                for store_shard_id in db.store_layout.local_shard_ids:
+                    keys_per_group[g_idx].append(
+                        db.store_layout.key_for(store_shard_id, block_hash)
+                    )
+                    chunks_per_group[g_idx].append((start, end))
+                    shards_per_group[g_idx].append(store_shard_id)
 
         addr_list: list[list[int]] = []
         size_list: list[list[int]] = []
         key_list: list[str] = []
         block_id_list: list[int] = []
         for g_idx, db in enumerate(self.token_databases):
-            if not self.group_participates[g_idx]:
+            if not chunks_per_group[g_idx]:
                 continue
-            mask = load_mask_per_group[g_idx]
-            chunks: list[tuple[int, int]] = []
-            store_shard_ids: list[StoreShardId] = []
-            for start, end, block_hash in db.process_tokens(
-                token_len,
-                req_meta.block_hashes,
-                mask_num,
-            ):
-                block_index = start // db.store_layout.block_size
-                if block_index >= len(mask) or not mask[block_index]:
-                    continue
-                boundary_tokens = (
-                    tail_key_boundaries.get(g_idx) if end == token_len else None
-                )
-                if boundary_tokens is not None:
-                    block_hash = req_meta.block_hashes[
-                        boundary_tokens // db.hash_block_size - 1
-                    ]
-                for store_shard_id in db.store_layout.local_shard_ids:
-                    key_list.append(db.store_layout.key_for(store_shard_id, block_hash))
-                    chunks.append((start, end))
-                    store_shard_ids.append(store_shard_id)
+            block_table = block_tables[g_idx]
+            block_ids = [NULL_BLOCK_ID] * (max(block_table) + 1)
+            for block_idx, block_id in block_table.items():
+                block_ids[block_idx] = block_id
             g_addrs, g_sizes, g_block_ids = db.store_layout.prepare_values(
-                chunks,
-                req_meta.block_ids[g_idx],
-                store_shard_ids,
+                chunks_per_group[g_idx], block_ids, shards_per_group[g_idx]
             )
+            key_list.extend(keys_per_group[g_idx])
             addr_list.extend(g_addrs)
             size_list.extend(g_sizes)
             block_id_list.extend(g_block_ids)
@@ -1704,7 +1681,6 @@ class MooncakeStoreWorker:
         self.can_put = (
             self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
         )
-        self.load_async = extra_config.get("load_async", True)
         # Mirrors MooncakeStoreConnector._capacity_only.
         self._capacity_only = (
             self.kv_role == "kv_consumer"
@@ -1832,7 +1808,8 @@ class MooncakeStoreWorker:
 
         self._kv_cache_config = kv_cache_config
         self.token_dbs: list[ChunkedTokenDatabase] = []
-        self._selective_lease: SelectiveLookupLease | None = None
+        # KV cache group id -> index of its token database, if stored.
+        self.store_group_ids = store_group_index(kv_cache_config)
 
         # a capacity-only instance does not need below utils
         if self._capacity_only:
@@ -1894,13 +1871,13 @@ class MooncakeStoreWorker:
                 extra_config.get("store_pp_size"),
             )
         self._init_lookup_key_prefixes()
-        if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE:
-            self._selective_lease = SelectiveLookupLease(
-                self.store,
-                self.token_dbs,
-                self._kv_cache_groups,
-                self._lookup_key_prefixes,
-                self._record_kv_connector_operation,
+        if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE and not callable(
+            getattr(self.store, "batch_probe_key", None)
+        ):
+            raise RuntimeError(
+                "VLLM_MOONCAKE_STORE_SELECTIVE_LEASE requires "
+                "MooncakeDistributedStore.batch_probe_key, which the installed "
+                "Mooncake version does not provide."
             )
 
     def _select_store_layout(
@@ -2399,16 +2376,13 @@ class MooncakeStoreWorker:
             ready_event_recving = threading.Event()
             recv_thread = KVCacheStoreRecvingThread(
                 self.store_service,
-                self.coord,
+                self.store_group_ids,
                 self.token_dbs,
                 self.block_size,
                 self.tp_rank,
                 ready_event_recving,
                 disk_offload_buffer_budget_bytes=self.disk_offload_buffer_budget_bytes,
                 record_operation=self._record_kv_connector_operation,
-                group_participates=[
-                    group.prefix_cacheable for group in self._kv_cache_groups
-                ],
                 is_hma_required=self._is_hma_required,
             )
             recv_thread.name = f"KVCacheStoreRecvingThread-{i}"
@@ -2444,16 +2418,8 @@ class MooncakeStoreWorker:
         """
         if self._capacity_only:
             return
-
-        for request in metadata.requests:
-            load_spec = request.load_spec
-            if load_spec is None or not load_spec.can_load:
-                continue
-
-            load_spec.token_len = load_spec.kvpool_cached_tokens
-            self.store_service.load_queue.put(request)
-
-        assert self.load_async, "load_async must be True for better performance."
+        for job in metadata.loads:
+            self.store_service.load_queue.put(job)
 
     def wait_for_save(self, metadata: MooncakeStoreConnectorMetadata):
         """Issue async stores with CUDA event synchronization.
@@ -2499,9 +2465,8 @@ class MooncakeStoreWorker:
         # on a `finished_sending` signal to get its blocks back.
         done_sending: set[str] = set()
         done_recving: set[str] = set()
-        if self.load_async:
-            for recv_thread in self.kv_recv_threads:
-                done_recving |= recv_thread.get_and_clear_finished_requests()
+        for recv_thread in self.kv_recv_threads:
+            done_recving |= recv_thread.get_and_clear_finished_requests()
 
         if done_recving:
             logger.debug(
@@ -2528,9 +2493,8 @@ class MooncakeStoreWorker:
             return KVConnectorTransferResults(done_sending, done_recving)
 
         failed_recving: set[str] = set()
-        if self.load_async:
-            for recv_thread in self.kv_recv_threads:
-                failed_recving |= recv_thread.get_and_clear_failed_requests()
+        for recv_thread in self.kv_recv_threads:
+            failed_recving |= recv_thread.get_and_clear_failed_requests()
 
         return KVConnectorTransferResults(
             finished_sending=done_sending,
@@ -2600,210 +2564,86 @@ class MooncakeStoreWorker:
             return None
         return MooncakeStoreWorkerMetadata(completed_saves=completed_saves)
 
-    def lookup(
-        self, num_tokens: int, block_hashes: Sequence[BlockHash]
-    ) -> MooncakeLookupResult | None:
-        """Check how many prefix tokens exist in the store.
+    def key_presence(
+        self,
+        keys: Sequence[Sequence[int]],
+        block_hashes: Sequence[BlockHash],
+        mode: bytes,
+    ) -> list[bool] | None:
+        """Whether every rank namespace that loads each key holds all of its
+        Store chunks; None if the store could not answer.
 
-        Checks across all rank-specific key namespaces that may be loaded. A
-        hit covering all `num_tokens` is re-derived below the request end so
-        the last token is recomputed for sampling.
+        `keys` are (KV cache group id, start, end) rows. LOOKUP_MODE and
+        LEASE_MODE lease what they find, PROBE_MODE leases nothing.
         """
         if self._capacity_only:
-            return MooncakeLookupResult(0)
-
-        token_len = self.coord.align_lookup_length(num_tokens)
-        if not block_hashes or token_len <= 0:
-            return MooncakeLookupResult(0)
-
-        # Build per-(group, hash) candidate keys expanded across rank namespaces.
-        # candidate_meta stores (group, hash_bytes, end_token) for each key slice.
-        candidate_keys: list[str] = []
-        candidate_meta: list[tuple[int, bytes, int]] = []
-        fine_grained = self.coord.enable_partial_hash_hits
-        lookup_masks = None if fine_grained else self.coord.lookup_mask(token_len)
-        for g_idx, db in enumerate(self.token_dbs):
-            if not self._kv_cache_groups[g_idx].prefix_cacheable:
+            return [False] * len(keys)
+        # Store object -> its index; keys that share a chunk share its objects.
+        objects: dict[str, int] = {}
+        # (token database, chunk end) -> the indices of the chunk's objects.
+        chunks: dict[tuple[int, int], list[int]] = {}
+        key_objects: list[list[int] | None] = []
+        for group_id, start, end in keys:
+            g_idx = self.store_group_ids.get(group_id)
+            if g_idx is None:
+                key_objects.append(None)
                 continue
-            spec_block_size = self._kv_cache_groups[g_idx].block_size
-            key_prefixes = self._lookup_key_prefixes[g_idx]
-            lookup_mask = None if lookup_masks is None else lookup_masks[g_idx]
-            unit_size = self.hash_block_size if fine_grained else db.chunk_size
-            max_units = (
-                min(token_len, len(block_hashes) * self.hash_block_size) // unit_size
-            )
-            for unit_id in range(max_units):
-                block_id = unit_id * unit_size // spec_block_size
-                if lookup_mask is not None and (
-                    block_id >= len(lookup_mask) or not lookup_mask[block_id]
-                ):
-                    continue
-                end_token = (unit_id + 1) * unit_size
-                h = block_hashes[end_token // self.hash_block_size - 1]
-                hash_hex = h.hex()
-                for key_prefix in key_prefixes:
-                    candidate_keys.append(
-                        PoolKey.build_key_string(key_prefix, hash_hex)
-                    )
-                candidate_meta.append((g_idx, bytes(h), end_token))
+            indices: list[int] = []
+            for _, chunk_end, chunk_hash in self.token_dbs[g_idx].process_tokens(
+                end, block_hashes, start
+            ):
+                chunk = chunks.get((g_idx, chunk_end))
+                if chunk is None:
+                    hash_hex = chunk_hash.hex()
+                    chunk = chunks[g_idx, chunk_end] = [
+                        objects.setdefault(
+                            PoolKey.build_key_string(key_prefix, hash_hex),
+                            len(objects),
+                        )
+                        for key_prefix in self._lookup_key_prefixes[g_idx]
+                    ]
+                indices.extend(chunk)
+            key_objects.append(indices)
+        if not objects:
+            return [False] * len(keys)
 
-        if not candidate_keys:
-            return MooncakeLookupResult(0)
-
+        names = list(objects)
+        store = self.store
+        assert store is not None
         exists_fn = (
-            self.store.batch_is_exist
-            if self._selective_lease is None
-            else self._selective_lease.probe
+            store.batch_probe_key if mode == PROBE_MODE else store.batch_is_exist
         )
-        lookup_start = time.perf_counter()
+        operation = "lookup_lease" if mode == LEASE_MODE else "lookup_exists"
+        start_time = time.perf_counter()
         try:
-            res = self.store_service.lookup_exists(candidate_keys, exists_fn)
+            res = self.store_service.lookup_exists(names, exists_fn)
         except Exception as e:
             self._record_kv_connector_operation(
-                "lookup_exists",
-                time.perf_counter() - lookup_start,
-                len(candidate_keys),
+                operation,
+                time.perf_counter() - start_time,
+                len(names),
                 status="error",
-                num_failed_keys=len(candidate_keys),
+                num_failed_keys=len(names),
             )
             logger.error("Remote connection failed in lookup: %s", e)
             return None
-
         failed_keys = sum(value < 0 for value in res)
         status = "ok"
         if failed_keys:
-            status = (
-                "error" if failed_keys == len(candidate_keys) else "partial_failure"
-            )
+            status = "error" if failed_keys == len(names) else "partial_failure"
         self._record_kv_connector_operation(
-            "lookup_exists",
-            time.perf_counter() - lookup_start,
-            len(candidate_keys),
+            operation,
+            time.perf_counter() - start_time,
+            len(names),
             status=status,
             num_failed_keys=failed_keys,
         )
         if failed_keys:
             return None
-
-        # A (group, hash) is "present" only when every namespace that will be
-        # loaded has it (per-group count: sharded groups need every rank's
-        # shard, replicated groups one namespace per unique KV head).
-        exists_set = set()
-        pos = 0
-        previous_page = None
-        preceding_chunks_present = True
-        for g_idx, hash_bytes, end_token in candidate_meta:
-            spec_block_size = self._kv_cache_groups[g_idx].block_size
-            page = (g_idx, (end_token - 1) // spec_block_size)
-            if page != previous_page:
-                preceding_chunks_present = True
-                previous_page = page
-            count = len(self._lookup_key_prefixes[g_idx])
-            present = all(res[pos + j] == 1 for j in range(count))
-            # A page-prefix hit covers every Store chunk before its final chunk.
-            if preceding_chunks_present and present:
-                exists_set.add((g_idx, hash_bytes))
-            if end_token % self.token_dbs[g_idx].chunk_size == 0:
-                preceding_chunks_present &= present
-            pos += count
-
-        hit, load_masks = self._longest_hit(
-            num_tokens, token_len, block_hashes, exists_set
-        )
-        if self._selective_lease is None:
-            return hit
-        return self._selective_lease.lease_hit(
-            block_hashes,
-            hit,
-            load_masks,
-            exists_set,
-            functools.partial(self._longest_hit, num_tokens, token_len, block_hashes),
-        )
-
-    def _longest_hit(
-        self,
-        num_tokens: int,
-        token_len: int,
-        block_hashes: Sequence[BlockHash],
-        exists_set: set[tuple[int, bytes]],
-    ) -> tuple[MooncakeLookupResult, tuple[list[bool], ...]]:
-        """Longest prefix hit and its load masks over the stored group/hash pairs."""
-        cached_block_pool = ExternalCachedBlockPool(
-            self.hash_block_size,
-            exists_set,
-        )
-        load_masks, hit_length = self.coord.find_longest_cache_hit(
-            block_hashes,
-            token_len,
-            cached_block_pool,
-        )
-        if hit_length >= num_tokens:
-            usable_length = self.coord.align_lookup_length(num_tokens - 1)
-            if usable_length <= 0:
-                return MooncakeLookupResult(0), ()
-            load_masks, hit_length = self.coord.find_longest_cache_hit(
-                block_hashes,
-                usable_length,
-                cached_block_pool,
-            )
-        return (
-            MooncakeLookupResult(
-                hit_length,
-                self._tail_key_boundaries(
-                    block_hashes,
-                    hit_length,
-                    cached_block_pool,
-                    load_masks,
-                ),
-            ),
-            load_masks,
-        )
-
-    def _tail_key_boundaries(
-        self,
-        block_hashes: Sequence[BlockHash],
-        hit_length: int,
-        cached_block_pool: ExternalCachedBlockPool,
-        load_masks: tuple[list[bool], ...],
-    ) -> tuple[TailKeyBoundary, ...]:
-        """Return the hash boundary used to store each group's tail block.
-
-        With fine-grained prefix matching, `hit_length` may fall within a
-        physical cache block and may not align with the hash boundary used to
-        store that block. For each KV-cache group, return the token boundary
-        whose hash was used as the store key.
-        """
-        if hit_length <= 0:
-            return ()
-
-        boundaries = []
-        hit_boundary_hash_idx = hit_length // self.hash_block_size - 1
-        for group_id, db in enumerate(self.token_dbs):
-            if not load_masks[group_id] or not load_masks[group_id][-1]:
-                continue
-            chunk_id = cdiv(hit_length, db.chunk_size) - 1
-            boundary_tokens = hit_length
-            contains_hit_boundary = cached_block_pool.contains(
-                group_id, block_hashes[hit_boundary_hash_idx]
-            )
-            if not self.coord.enable_partial_hash_hits:
-                assert contains_hit_boundary
-            if not contains_hit_boundary:
-                next_chunk_hash_idx = min(
-                    (chunk_id + 1) * db.chunk_size // self.hash_block_size,
-                    len(block_hashes),
-                )
-                for hash_idx in range(hit_boundary_hash_idx + 1, next_chunk_hash_idx):
-                    if cached_block_pool.contains(group_id, block_hashes[hash_idx]):
-                        boundary_tokens = (hash_idx + 1) * self.hash_block_size
-                        break
-                else:
-                    raise AssertionError(
-                        f"No tail key found for cache group {group_id} at "
-                        f"hit length {hit_length}"
-                    )
-            boundaries.append(TailKeyBoundary(group_id, boundary_tokens))
-        return tuple(boundaries)
+        return [
+            indices is not None and all(res[i] == 1 for i in indices)
+            for indices in key_objects
+        ]
 
     def get_kv_events(self) -> list[BlockStored]:
         if self.enable_kv_events and self.kv_send_thread is not None:
@@ -2856,7 +2696,7 @@ class LookupKeyServer:
     """ZMQ server on worker rank 0 for the LookupKey admin channel.
 
     Handles two request types, tagged at frame 0:
-    - `LOOKUP_MSG`: prefix-cache hit query, returns its load plan.
+    - `PRESENCE_MSG`: which store keys exist, one answer per key.
     - `RESET_MSG`: drains the send thread queue, then runs
       `store.remove_all(force=True)`. Caller must have paused the
       scheduler first.
@@ -2887,17 +2727,19 @@ class LookupKeyServer:
                 all_frames = self.socket.recv_multipart(copy=False)
                 msg_type = bytes(all_frames[0])
 
-                if msg_type == LOOKUP_MSG:
-                    num_tokens = int.from_bytes(all_frames[1], byteorder="big")
+                if msg_type == PRESENCE_MSG:
+                    mode = bytes(all_frames[1])
                     hash_len = int.from_bytes(all_frames[2], byteorder="big")
-                    blob = all_frames[3].buffer
-                    block_hashes = BlobBlockHashes(blob, hash_len)
+                    block_hashes = BlobBlockHashes(all_frames[3].buffer, hash_len)
+                    keys = decode_keys(all_frames[4].buffer)
                     try:
-                        result = self.store_worker.lookup(num_tokens, block_hashes)
+                        if mode not in PRESENCE_MODES:
+                            raise ValueError(f"Unknown presence mode {mode!r}")
+                        present = self.store_worker.key_presence(
+                            keys.tolist(), block_hashes, mode
+                        )
                         self.socket.send(
-                            RESP_ERR
-                            if result is None
-                            else encode_lookup_response(result)
+                            RESP_ERR if present is None else encode_presence(present)
                         )
                     except Exception:
                         logger.exception("Mooncake prefix lookup failed")
@@ -2948,13 +2790,13 @@ RESET_TIMEOUT_S = 60.0
 
 @dataclasses.dataclass(slots=True)
 class LookupState:
-    future: Future[MooncakeLookupResult]
-    signature: tuple[int, int, bytes]
+    future: Future[list[bool]]
+    signature: tuple[int, KVKey | None]
     deadline: float
     # Freshness runs from when the RPC returned, not when it was queued.
     completed_at: float | None = None
     # Repeated reads of a cached outcome must not update the breaker again.
-    result: MooncakeLookupResult | None = None
+    result: list[bool] | None = None
 
     def __post_init__(self) -> None:
         self.future.add_done_callback(self._mark_completed)
@@ -2963,23 +2805,21 @@ class LookupState:
         self.completed_at = time.monotonic()
 
 
-def _lookup_signature(
-    num_tokens: int, block_hashes: list[BlockHash]
-) -> tuple[int, int, bytes]:
-    # Block hashes form a cumulative chain; its last hash identifies it.
-    return (
-        num_tokens,
-        len(block_hashes),
-        bytes(block_hashes[-1]) if block_hashes else b"",
-    )
+def _lookup_signature(keys: Sequence[KVKey]) -> tuple[int, KVKey | None]:
+    # Keys follow the request's chained hashes; the last one identifies them.
+    return len(keys), keys[-1] if keys else None
 
 
 class LookupKeyClient:
     """ZMQ client for the LookupKey admin channel.
 
-    Routes both prefix-cache lookups and admin commands (currently:
+    Routes both store key lookups and admin commands (currently:
     `reset`) to `LookupKeyServer` on worker rank 0. The first frame
     of every request is a named tag from `protocol.py`.
+
+    Lookups lease the keys they find, except with
+    `VLLM_MOONCAKE_STORE_SELECTIVE_LEASE`: then they only probe, and `lease`
+    leases the keys a load reads.
     """
 
     class _LookupExpired(TimeoutError):
@@ -2990,6 +2830,8 @@ class LookupKeyClient:
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         self._lookup_timeout_s = extra_config.get("lookup_timeout_s", 1.0)
         assert self._lookup_timeout_s > 0, "lookup_timeout_s must be positive"
+        self.selective_lease = envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE
+        self._lookup_mode = PROBE_MODE if self.selective_lease else LOOKUP_MODE
         self.circuit_breaker = CircuitBreaker(
             "Mooncake lookup",
             LOOKUP_BREAKER_COOLDOWN_S,
@@ -3015,6 +2857,7 @@ class LookupKeyClient:
             max_workers=1, thread_name_prefix="MooncakeLookupClient"
         )
         self._lookups: dict[str, LookupState] = {}
+        self._leases: dict[str, LookupState] = {}
         prefetch_limit = extra_config.get("lookup_prefetch_limit", 0)
         self._prefetch_slots = (
             threading.BoundedSemaphore(prefetch_limit) if prefetch_limit > 0 else None
@@ -3037,32 +2880,39 @@ class LookupKeyClient:
                 # REQ_CORRELATE can discard a late reply after POLLIN.
                 continue
 
-    def _lookup(
-        self, num_tokens: int, block_hashes: list[BlockHash], deadline: float
-    ) -> MooncakeLookupResult:
-        if time.monotonic() >= deadline:
-            raise self._LookupExpired("Mooncake lookup expired while queued")
+    @staticmethod
+    def _frames(
+        keys: Sequence[KVKey], block_hashes: Sequence[BlockHash], mode: bytes
+    ) -> tuple[bytes, ...]:
+        # Built on the caller's thread: the request's hashes may change later.
         hash_len = len(block_hashes[0]) if block_hashes else 0
-        all_frames = (
-            LOOKUP_MSG,
-            num_tokens.to_bytes(4, byteorder="big"),
+        return (
+            PRESENCE_MSG,
+            mode,
             hash_len.to_bytes(2, byteorder="big"),
             b"".join(block_hashes),
+            encode_keys(keys),
         )
-        return decode_lookup_response(self._request(all_frames, deadline))
 
-    def lookup(
+    def _lookup(
+        self, frames: tuple[bytes, ...], num_keys: int, deadline: float
+    ) -> list[bool]:
+        if time.monotonic() >= deadline:
+            raise self._LookupExpired("Mooncake lookup expired while queued")
+        return decode_presence(self._request(frames, deadline), num_keys)
+
+    def _query(
         self,
+        states: dict[str, LookupState],
         req_id: str,
-        num_tokens: int,
-        block_hashes: list[BlockHash],
-        non_block: bool = False,
-    ) -> MooncakeLookupResult | None:
-        """If non_block is True, will return None until the result is ready,
-        then cache it until expiry or discard()."""
+        keys: Sequence[KVKey],
+        block_hashes: Sequence[BlockHash],
+        mode: bytes,
+        non_block: bool,
+    ) -> list[bool] | None:
         now = time.monotonic()
-        signature = _lookup_signature(num_tokens, block_hashes)
-        state = self._lookups.get(req_id)
+        signature = _lookup_signature(keys)
+        state = states.get(req_id)
         if state is not None and (
             state.signature != signature
             or (
@@ -3070,21 +2920,24 @@ class LookupKeyClient:
                 and now - state.completed_at > self._lookup_ttl_s
             )
         ):
-            self.discard(req_id)
+            self._drop(states, req_id)
             state = None
         if state is None:
             # Only new lookups are gated; pending ones are bounded by deadline.
             if not self.circuit_breaker.allow():
-                return MooncakeLookupResult(0)
+                return [False] * len(keys)
             deadline = now + self._lookup_timeout_s
             state = LookupState(
                 future=self.executor.submit(
-                    self._lookup, num_tokens, list(block_hashes), deadline
+                    self._lookup,
+                    self._frames(keys, block_hashes, mode),
+                    len(keys),
+                    deadline,
                 ),
                 signature=signature,
                 deadline=deadline,
             )
-            self._lookups[req_id] = state
+            states[req_id] = state
         if state.result is None:
             remaining_s = state.deadline - time.monotonic()
             if non_block and not state.future.done() and remaining_s > 0:
@@ -3100,14 +2953,44 @@ class LookupKeyClient:
                 else:
                     self.circuit_breaker.record_failure()
                     logger.error("Mooncake lookup failed for %s: %s", req_id, e)
-                state.result = MooncakeLookupResult(0)
-        result = state.result
+                state.result = [False] * len(keys)
+        return state.result
+
+    def lookup(
+        self,
+        req_id: str,
+        keys: Sequence[KVKey],
+        block_hashes: Sequence[BlockHash],
+        non_block: bool = False,
+    ) -> list[bool] | None:
+        """Whether the store holds each of `keys`. With `non_block`, None until
+        the answer arrives; the answer is then cached until it expires or
+        `discard()`. A failed or expired lookup answers False for every key."""
+        result = self._query(
+            self._lookups, req_id, keys, block_hashes, self._lookup_mode, non_block
+        )
         if not non_block:
-            self.discard(req_id)
+            self._drop(self._lookups, req_id)
+        return result
+
+    def lease(
+        self,
+        req_id: str,
+        keys: Sequence[KVKey],
+        block_hashes: Sequence[BlockHash],
+        non_block: bool = False,
+    ) -> list[bool] | None:
+        """Lease `keys` for a load and answer which the store still holds, as
+        `lookup` does. Each answer is returned once."""
+        result = self._query(
+            self._leases, req_id, keys, block_hashes, LEASE_MODE, non_block
+        )
+        if result is not None:
+            self._drop(self._leases, req_id)
         return result
 
     def prefetch(
-        self, req_id: str, num_tokens: int, block_hashes: list[BlockHash]
+        self, req_id: str, keys: Sequence[KVKey], block_hashes: Sequence[BlockHash]
     ) -> bool:
         """Start a lookup for a newly added request; a later lookup(req_id)
         reuses it. At most `lookup_prefetch_limit` prefetches are in flight;
@@ -3122,7 +3005,10 @@ class LookupKeyClient:
         try:
             deadline = time.monotonic() + self._lookup_timeout_s
             future = self.executor.submit(
-                self._lookup, num_tokens, list(block_hashes), deadline
+                self._lookup,
+                self._frames(keys, block_hashes, self._lookup_mode),
+                len(keys),
+                deadline,
             )
         except RuntimeError:  # executor shut down
             slots.release()
@@ -3130,16 +3016,22 @@ class LookupKeyClient:
         future.add_done_callback(lambda _: slots.release())
         self._lookups[req_id] = LookupState(
             future=future,
-            signature=_lookup_signature(num_tokens, block_hashes),
+            signature=_lookup_signature(keys),
             deadline=deadline,
         )
         return True
 
-    def discard(self, req_id: str) -> None:
-        """Drop any cached/in-flight lookup for `req_id` (e.g. on abort)."""
-        state = self._lookups.pop(req_id, None)
+    @staticmethod
+    def _drop(states: dict[str, LookupState], req_id: str) -> None:
+        state = states.pop(req_id, None)
         if state is not None:
             state.future.cancel()
+
+    def discard(self, req_id: str) -> None:
+        """Drop any cached/in-flight lookup or lease for `req_id` (e.g. on
+        abort)."""
+        self._drop(self._lookups, req_id)
+        self._drop(self._leases, req_id)
 
     def _reset(self) -> bool:
         """Trigger `store.remove_all(force=True)` on worker rank 0.
@@ -3159,12 +3051,12 @@ class LookupKeyClient:
     def reset(self) -> bool:
         success = self.executor.submit(self._reset).result()
         if success:
-            for req_id in list(self._lookups):
+            for req_id in list(self._lookups) + list(self._leases):
                 self.discard(req_id)
         return success
 
     def close(self):
-        for req_id in list(self._lookups):
+        for req_id in list(self._lookups) + list(self._leases):
             self.discard(req_id)
         self.executor.shutdown(wait=False, cancel_futures=True)
         self.socket.close(linger=0)

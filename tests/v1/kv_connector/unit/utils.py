@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import tempfile
 from collections import defaultdict
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 from itertools import count
 from pathlib import Path
@@ -28,6 +28,14 @@ from vllm.config import (
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed import parallel_state
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.store.interface import (
+    KVStoreConnector,
+    LookupResult,
+)
+from vllm.distributed.kv_transfer.kv_connector.store.loads import (
+    StoreLoadJob,
+    StoreLoadPlanner,
+)
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     contiguous_byte_ranges,
     pair_shards,
@@ -52,8 +60,13 @@ from vllm.model_executor.layers.mamba.short_conv import ShortConv
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.hashing import sha256
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.kv_cache_utils import (
+    KVCacheBlock,
+    get_request_block_hasher,
+    init_none_hash,
+)
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler, SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -748,6 +761,84 @@ KVConnectorFactory.register_connector(
 KVConnectorFactory.register_connector(
     "MockKVConnector", __name__, MockKVConnector.__name__
 )
+
+
+class HeldKeysStore(KVStoreConnector):
+    """A KV store holding the keys of `held`, as (KV cache group id, end)."""
+
+    def __init__(self, held: Iterable[tuple[int, int]] = ()):
+        self.held = set(held)
+        self.pending = False
+        # Keys found evicted when a load reserves them.
+        self.evicted_on_prepare: set[tuple[int, int]] = set()
+        # The keys of the last lookup, as (group id, start, end).
+        self.asked: list[tuple[int, int, int]] = []
+        self.released: list[str] = []
+
+    def lookup(self, request_id, keys, block_hashes):
+        self.asked = [(key.group_id, key.start, key.end) for key in keys]
+        if self.pending:
+            return [LookupResult.PENDING] * len(keys)
+        return [
+            LookupResult.HIT
+            if (key.group_id, key.end) in self.held
+            else LookupResult.MISS
+            for key in keys
+        ]
+
+    def prepare_load(self, request_id, keys, block_hashes):
+        evicted = {(key.group_id, key.end) for key in keys} & self.evicted_on_prepare
+        self.held -= evicted
+        self.evicted_on_prepare -= evicted
+        return [(key.group_id, key.end) not in evicted for key in keys]
+
+    def release(self, request_id):
+        self.released.append(request_id)
+
+
+def make_store_load_planner(
+    store: KVStoreConnector,
+    kv_cache_config: KVCacheConfig,
+    vllm_config: VllmConfig | None = None,
+) -> StoreLoadPlanner:
+    """A load planner over `store`."""
+    if vllm_config is None:
+        vllm_config = create_vllm_config(
+            kv_connector="MooncakeStoreConnector", kv_role="kv_both"
+        )
+    return StoreLoadPlanner(store, kv_cache_config, vllm_config)
+
+
+def plan_store_load(
+    planner: StoreLoadPlanner,
+    request: Request,
+    kv_cache_config: KVCacheConfig,
+) -> tuple[int, StoreLoadJob | None]:
+    """The hit the planner loads for `request` and the job it sends the
+    workers, with every group's blocks numbered from 1."""
+    # A store that finds keys gone when the load reserves them is asked again.
+    for _ in range(3):
+        hit, _ = planner.get_num_new_matched_tokens(request, 0)
+        if hit is not None:
+            break
+    assert hit is not None
+    if not hit:
+        return 0, None
+    planner.update_state_after_alloc(
+        request,
+        KVCacheBlocks(
+            tuple(
+                [
+                    KVCacheBlock(block_id)
+                    for block_id in range(1, cdiv(hit, group.block_size) + 1)
+                ]
+                for group in kv_cache_config.kv_cache_groups
+            )
+        ),
+        hit,
+    )
+    (job,) = planner.take_load_jobs()
+    return hit, job
 
 
 def make_kv_cache_config(
