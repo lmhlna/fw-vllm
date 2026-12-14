@@ -3583,6 +3583,30 @@ def test_spec_rejects_invalid_access_mode():
         )
 
 
+@pytest.mark.parametrize(
+    ("backend", "expected"),
+    [("default", False), ("shm", False), ("thp", True)],
+)
+def test_spec_parses_cpu_memory_backend(backend, expected):
+    spec = TieringOffloadingSpec(
+        make_offloading_config(
+            spec_name="TieringOffloadingSpec",
+            extra_config={"cpu_memory_backend": backend},
+        )
+    )
+    assert spec.use_thp is expected
+
+
+def test_spec_rejects_invalid_cpu_memory_backend():
+    with pytest.raises(ValueError, match="Invalid cpu_memory_backend"):
+        TieringOffloadingSpec(
+            make_offloading_config(
+                spec_name="TieringOffloadingSpec",
+                extra_config={"cpu_memory_backend": "hugepages"},
+            )
+        )
+
+
 def test_tiering_spec_segments_region_and_skips_scheduler_prefault(monkeypatch):
     """The scheduler maps the workers' segments without pre-faulting or pinning
     them, and releasing its mapping leaves the workers' files in place."""

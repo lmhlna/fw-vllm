@@ -24,6 +24,7 @@ from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
+    parse_use_thp,
 )
 from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 
@@ -171,6 +172,7 @@ class CPUOffloadingSpec(OffloadingSpec):
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         self._runtime = get_device_runtime()
+        self.use_thp = parse_use_thp(self.extra_config)
 
         # Pre-fault and pin the region in the background; the engine serves
         # without offloading until every worker is ready.
@@ -344,6 +346,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                 private=not self.replicated_layout,
                 populate_shard=None if self.async_init else prefault_shard,
                 populate=not self.async_init,
+                use_thp=self.use_thp,
                 registrar=runtime,
             )
         try:
