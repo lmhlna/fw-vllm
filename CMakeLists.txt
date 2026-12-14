@@ -1350,6 +1350,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   set(VLLM_ROCM_EXT_SRC
     "csrc/rocm/torch_bindings.cpp"
     "csrc/rocm/attention_dispatch.cu"
+    "csrc/rocm/rccl_quant_ar.cu"
     ${VLLM_ATTENTION_PAGED_ATTN_SRC})
 
   # Compress the offloaded device binaries. The 9-arch release build packs
