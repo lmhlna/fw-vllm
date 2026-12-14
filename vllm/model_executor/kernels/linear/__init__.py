@@ -127,6 +127,9 @@ from vllm.model_executor.kernels.linear.mixed_precision.machete import (
 from vllm.model_executor.kernels.linear.mixed_precision.marlin import (
     MarlinLinearKernel,
 )
+from vllm.model_executor.kernels.linear.mixed_precision.quack_w4a16 import (
+    QuackW4A16LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mixed_precision.rdna3_w4a16 import (
     RDNA3W4A16LinearKernel,
 )
@@ -406,6 +409,9 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
     "machete": {
         MacheteLinearKernel,
     },
+    "quack": {
+        QuackW4A16LinearKernel,
+    },
     "fbgemm": {
         FbgemmNvFp4LinearKernel,
     },
@@ -583,6 +589,7 @@ _POSSIBLE_WFP8A16_KERNELS: dict[PlatformEnum, list[type[Fp8LinearKernel]]] = {
 _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
     PlatformEnum.CUDA: [
         CutlassW4A8LinearKernel,
+        QuackW4A16LinearKernel,
         MacheteLinearKernel,
         MarlinLinearKernel,
         ConchLinearKernel,
@@ -1552,6 +1559,7 @@ __all__ = [
     "RDNAHybridW4A16LinearKernel",
     "RDNAW8A16LinearKernel",
     "MacheteLinearKernel",
+    "QuackW4A16LinearKernel",
     "MarlinLinearKernel",
     "TritonW4A16LinearKernel",
     "XPUW4A8IntLinearKernel",
