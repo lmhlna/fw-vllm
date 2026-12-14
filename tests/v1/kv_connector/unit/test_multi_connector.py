@@ -2600,6 +2600,28 @@ def test_nixl_has_unordered_loads(multi, kv_role, bidirectional, expected):
     assert scheduler.connector.has_unordered_loads is expected
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("child_connector", ["MooncakeConnector", "NixlConnector"])
+def test_multi_connector_enables_ascending_block_allocation(child_connector: str):
+    """MultiConnector forwards pool binding so participating children opt in."""
+    config = create_vllm_config(
+        kv_connector="MultiConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": child_connector, "kv_role": "kv_consumer"},
+            ]
+        },
+    )
+    config.cache_config.enable_prefix_caching = False
+    pool = create_scheduler(config, num_blocks=32).kv_cache_manager.block_pool
+
+    first = pool.get_new_blocks(8)
+    pool.free_blocks(reversed(first))
+    recycled = pool.get_new_blocks(8)
+    assert [b.block_id for b in recycled] == [b.block_id for b in first]
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="Requires GPU to instantiate LLM"
 )

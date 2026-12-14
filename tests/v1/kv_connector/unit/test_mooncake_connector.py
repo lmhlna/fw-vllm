@@ -4174,3 +4174,40 @@ async def test_send_kv_to_decode_releases_sending_on_transfer_error():
     await asyncio.sleep(0)
     other_tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
     assert other_tasks == []
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("producer_apc", [True, False])
+def test_mooncake_scheduler_enables_ascending_block_allocation(producer_apc: bool):
+    """MooncakeConnector binds ascending allocation on both P and D schedulers."""
+    p_config = create_vllm_config(
+        kv_connector="MooncakeConnector", kv_role="kv_producer"
+    )
+    p_config.cache_config.enable_prefix_caching = producer_apc
+    d_config = create_vllm_config(
+        kv_connector="MooncakeConnector", kv_role="kv_consumer"
+    )
+    d_config.cache_config.enable_prefix_caching = False
+
+    p_pool = create_scheduler(p_config, num_blocks=32).kv_cache_manager.block_pool
+    d_pool = create_scheduler(d_config, num_blocks=32).kv_cache_manager.block_pool
+
+    p_first = p_pool.get_new_blocks(8)
+    if producer_apc:
+        # Simulate P holding ascending fresh/cached prefix blocks while D recycles.
+        p_blocks = p_first
+    else:
+        p_pool.free_blocks(reversed(p_first))
+        p_blocks = p_pool.get_new_blocks(8)
+
+    d_first = d_pool.get_new_blocks(8)
+    d_pool.free_blocks(reversed(d_first))
+    d_recycled = d_pool.get_new_blocks(8)
+
+    p_ids = np.asarray([b.block_id for b in p_blocks], dtype=np.int64)
+    d_ids = np.asarray([b.block_id for b in d_recycled], dtype=np.int64)
+    assert p_ids.tolist() == [b.block_id for b in p_first]
+    assert d_ids.tolist() == [b.block_id for b in d_first]
+    starts, lengths = _contiguous_runs(p_ids, d_ids)
+    assert starts.tolist() == [0]
+    assert lengths.tolist() == [8]

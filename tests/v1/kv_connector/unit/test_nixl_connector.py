@@ -5786,3 +5786,20 @@ def test_restored_agent_creates_the_startup_backends(dist_init):
     }
     assert worker.nixl_wrapper.created_backends == [("UCX", ucx_params)]
     assert worker._create_nixl_wrapper().created_backends == [("UCX", ucx_params)]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("kv_connector", ["NixlConnector", "NixlPushConnector"])
+@pytest.mark.parametrize("kv_role", ["kv_producer", "kv_consumer"])
+def test_nixl_scheduler_enables_ascending_block_allocation(
+    kv_connector: str, kv_role: str
+):
+    """NIXL connectors opt into ascending GPU BlockPool allocation on scheduler."""
+    config = create_vllm_config(kv_connector=kv_connector, kv_role=kv_role)
+    config.cache_config.enable_prefix_caching = False
+    pool = create_scheduler(config, num_blocks=32).kv_cache_manager.block_pool
+
+    first = pool.get_new_blocks(8)
+    pool.free_blocks(reversed(first))
+    recycled = pool.get_new_blocks(8)
+    assert [b.block_id for b in recycled] == [b.block_id for b in first]
