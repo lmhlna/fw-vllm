@@ -79,3 +79,44 @@ kernels:
   automatic selection and a warning is logged.
 - If the backend has a kernel but it cannot run on the device or implement the
   layer, startup fails.
+
+## NVFP4 on RDNA 3 and RDNA 3.5
+
+On ROCm, dense NVFP4 layers use the RDNA 3 selector for `gfx110x` and the
+RDNA 3.5 selector for `gfx115x` when `flydsl>=0.4.1` is available. The selectors
+were tuned on `gfx1100` and `gfx1151`, respectively. Performance on other
+devices in each family has not been validated.
+
+FlyDSL repacks the compressed weights at load time. For aligned BF16 inputs,
+both selectors choose tiles and K partitions using the matrix dimensions and
+the device's reported multiprocessor count. RDNA 3 falls back to the RDNA 3.5
+rules for layouts without a dedicated schedule.
+
+Small BF16 batches can use fused weight decode and BF16 pair dots. The switch
+to wave32 WMMA depends on the token count, projection width, and K alignment.
+Some narrow WMMA schedules reduce K slices within a workgroup or share the
+decode table in LDS. Selected BF16 prefill schedules load two adjacent K16
+weight groups and their scales together. For selected long prefills, a separate FlyDSL
+kernel reads the same repacked weights and lookup table to produce a temporary
+BF16 or FP16 matrix once per call. The backend can reuse that matrix across
+chunked or batched GEMMs.
+
+Both activation schemes compute with 16-bit activations.
+
+- **W4A16 (`nvfp4_w4a16`)** feeds BF16 or FP16 activations directly into the
+  GEMM with packed NVFP4 weights.
+- **W4A4 (`nvfp4_w4a4`)** emulates FP4 activation rounding by quantizing and
+  dequantizing the activations before the 16-bit GEMM.
+
+Both modes match their reference emulation paths within the tolerances checked
+by the kernel correctness tests.
+
+Use the `nvfp4_w4a16` key to select FlyDSL for weight-only NVFP4 layers:
+
+```bash
+vllm serve <weight-only-nvfp4-checkpoint> \
+  --kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a16":"flydsl"}}'
+```
+
+Set that key to `emulation` to use per-forward weight dequantization.
+MoE expert layers have their own backend selection.
