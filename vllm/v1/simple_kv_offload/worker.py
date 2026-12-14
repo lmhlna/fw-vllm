@@ -92,6 +92,8 @@ class SimpleCPUOffloadWorker:
         self._pending_store_event_indices: set[int] = set()
         # Completed store events to report via build_connector_worker_meta
         self._completed_store_events: dict[int, int] = {}
+        # Store events whose copy raised, reported the same way
+        self._failed_store_events: dict[int, int] = {}
 
     def register_kv_caches(
         self,
@@ -392,19 +394,39 @@ class SimpleCPUOffloadWorker:
         return None, finished_recving or None
 
     def build_connector_worker_meta(self) -> SimpleCPUOffloadWorkerMetadata | None:
-        """Return completed store events since the last call."""
+        """Return completed and failed store events since the last call."""
+        # Drained before the poll: a failed copy records its event index before
+        # it appends the completing event, so the index is here by now.
+        backend = self._backend
+        failed = backend.take_store_failures() if backend is not None else set()
         if self._pending_store_event_indices:
             store_wm = self._poll_stream_events(is_store=True)
             for j in [j for j in self._pending_store_event_indices if j <= store_wm]:
                 self._pending_store_event_indices.discard(j)
-                self._completed_store_events[j] = 1
-        if not self._completed_store_events:
+                if j in failed:
+                    self._failed_store_events[j] = 1
+                else:
+                    self._completed_store_events[j] = 1
+        if not self._completed_store_events and not self._failed_store_events:
             return None
         meta = SimpleCPUOffloadWorkerMetadata(
             completed_store_events=self._completed_store_events,
+            failed_store_events=self._failed_store_events,
         )
         self._completed_store_events = {}
+        self._failed_store_events = {}
         return meta
+
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        """Return GPU block ids whose load copy failed since the last call.
+
+        Reported to the engine as `invalid_block_ids`, so a request whose
+        restore did not land is recomputed instead of resuming on a hole.
+        """
+        backend = self._backend
+        if backend is None:
+            return set()
+        return backend.take_load_failures()
 
     def handle_preemptions(
         self, kv_connector_metadata: SimpleCPUOffloadMetadata
