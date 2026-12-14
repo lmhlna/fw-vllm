@@ -14,7 +14,8 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
 )
-from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
+from vllm.config import AuxOutputConfig, KVTransferConfig, ParallelConfig, VllmConfig
+from vllm.distributed.aux_output_connector.connector import retained_objects
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
@@ -45,6 +46,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
+from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
@@ -1497,3 +1499,36 @@ def test_blocks_per_chunk_must_be_positive():
 
     with pytest.raises(ValueError, match="greater than 0"):
         build_offloading_config(config, _make_kv_cache_config())
+
+
+@pytest.mark.parametrize(
+    "spec_name,extra_config",
+    [
+        ("CPUOffloadingSpec", {"cpu_bytes_to_use": 1 << 20}),
+        ("TieringOffloadingSpec", {"cpu_bytes_to_use": 1 << 20}),
+        ("FSOffloadingSpec", {"root_dir": "/nonexistent"}),
+    ],
+    ids=["cpu", "tiering-cpu-primary", "fs-disk-zero"],
+)
+def test_routed_experts_are_retained_for_the_native_cpu_tier(
+    spec_name: str, extra_config: dict
+):
+    """Without `max_bytes`, routed experts are retained for twice the GPU KV
+    cache plus every token a local CPU tier holds, so a prefix the tier
+    loads back keeps its rows. Non-CPU specs (e.g. disk) keep the default."""
+    config = _make_vllm_config(extra_config={"spec_name": spec_name, **extra_config})
+    config.aux_output_config = AuxOutputConfig(enable_return_routed_experts=True)
+    kv_cache_config = _make_kv_cache_config()
+
+    num_objects, hash_block_size = retained_objects(config, kv_cache_config)
+
+    tier_tokens = 0
+    if spec_name == "CPUOffloadingSpec":
+        spec = CPUOffloadingSpec(build_offloading_config(config, kv_cache_config))
+        tier_tokens = spec.num_chunks * spec.blocks_per_chunk * 16
+        assert tier_tokens > 0
+    elif spec_name == "TieringOffloadingSpec":
+        spec = TieringOffloadingSpec(build_offloading_config(config, kv_cache_config))
+        tier_tokens = spec.num_chunks * spec.blocks_per_chunk * 16
+        assert tier_tokens > 0
+    assert num_objects * hash_block_size == 2 * 16 * 16 + tier_tokens
