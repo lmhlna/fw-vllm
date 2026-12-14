@@ -17,6 +17,7 @@ from vllm.model_executor.determinism.batch_invariant import (
     enable_batch_invariant_mode,
     matmul_batch_invariant,
     matmul_persistent,
+    mm_batch_invariant,
 )
 from vllm.model_executor.determinism.batch_invariant_configs import (
     _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS,
@@ -353,3 +354,43 @@ def test_bmm_graph_replay_preserves_tile_invariance(dtype):
         actual = out.clone()
         eager = bmm_batch_invariant(x, weights)
         assert torch.equal(actual.contiguous().view(bit_dtype), eager.view(bit_dtype))
+
+
+@skip_unsupported
+@pytest.mark.usefixtures("batch_invariant_mode")
+def test_fp32_no_tf32_truncation():
+    """Verify FP32 batch-invariant matmul/bmm kernels preserve IEEE FP32."""
+    device = torch.device(DEVICE_TYPE)
+    pos = torch.arange(0, 32768, device=device, dtype=torch.float32)
+
+    out_bmm = bmm_batch_invariant(
+        torch.ones((1, 1, 1), device=device, dtype=torch.float32),
+        pos.view(1, 1, -1),
+    ).view(-1)
+    assert torch.equal(out_bmm, pos)
+
+    out_mm = matmul_persistent(
+        torch.ones((1, 1), device=device, dtype=torch.float32),
+        pos.view(1, -1),
+    ).view(-1)
+    assert torch.equal(out_mm, pos)
+
+    # Exercises matmul_descriptor_persistent on XPU (with 16-element aligned K)
+    # and matmul_persistent on CUDA/ROCm.
+    a_pos = torch.zeros((1, 16), device=device, dtype=torch.float32)
+    a_pos[0, 0] = 1.0
+    b_pos = torch.zeros((16, 32768), device=device, dtype=torch.float32)
+    b_pos[0] = pos
+    assert torch.equal(mm_batch_invariant(a_pos, b_pos).view(-1), pos)
+
+    torch.manual_seed(0)
+    x = torch.randn((64, 4096), device=device, dtype=torch.float32)
+    w = torch.randn((4096, 128), device=device, dtype=torch.float32) * (4096**-0.5)
+    ref = (x.cpu() @ w.cpu()).to(device)
+    torch.testing.assert_close(matmul_persistent(x, w), ref, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(mm_batch_invariant(x, w), ref, rtol=1e-4, atol=1e-4)
+
+    xb = torch.randn((4, 64, 4096), device=device, dtype=torch.float32)
+    wb = torch.randn((4, 4096, 128), device=device, dtype=torch.float32) * (4096**-0.5)
+    ref_b = torch.bmm(xb.cpu(), wb.cpu()).to(device)
+    torch.testing.assert_close(bmm_batch_invariant(xb, wb), ref_b, rtol=1e-4, atol=1e-4)
