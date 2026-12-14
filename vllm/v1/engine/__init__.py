@@ -207,6 +207,9 @@ class EngineCoreReadyResponse:
     kv_cache_metrics: bool = False
     # Empty for models without a KV cache.
     kv_cache_groups: list[KVCacheGroupMetadata] = field(default_factory=list)
+    # A local hit may require alignment to a multiple of the hash block size.
+    hash_block_size: int | None = None
+    cache_hit_alignment_tokens: int | None = None
 
 
 class EngineCoreRequest(
