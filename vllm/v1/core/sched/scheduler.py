@@ -1232,6 +1232,15 @@ class Scheduler(SchedulerInterface):
                     skip_request(request_queue)
                     continue
 
+                if (
+                    request_queue is self.kv_holding_waiting
+                    and not self._holds_kv_blocks(request)
+                ):
+                    # Its async KV load failed with no valid prefix, so
+                    # _update_waiting_for_remote_kv freed its blocks.
+                    self.waiting.prepend_request(request_queue.pop_request())
+                    continue
+
                 if request.num_stale_output_tokens and not request.drop_stale_output:
                     # Deliverable stale output still in flight: resuming now
                     # could resample a position that output later delivers.
@@ -1631,9 +1640,10 @@ class Scheduler(SchedulerInterface):
                     # no forward progress and isn't preemptible here. Admit it
                     # only if it fits in (free - other in-flight reservations)
                     # plus its own spec decode step blocks, to avoid deadlock and
-                    # predictable preemptions.
+                    # predictable preemptions. A failed load that freed its blocks
+                    # keeps its reservation, which must not gate its own retry.
                     reserved_blocks = (
-                        self._inflight_prefill_reserved_blocks()
+                        self._inflight_prefill_reserved_blocks(excluding=request)
                         + self._spec_decode_step_blocks
                     )
 
@@ -4039,11 +4049,19 @@ class Scheduler(SchedulerInterface):
                 kv_fetch_stages[request] = stage
                 self._kv_fetch_counts[stage] += 1
 
-    def _inflight_prefill_reserved_blocks(self) -> int:
-        """Num blocks in-flight prefills still need to finish (their reservation)."""
-        return self._parked_reserved_blocks + sum(
-            self._request_remaining_blocks(req) for req in self._inflight_prefills
+    def _inflight_prefill_reserved_blocks(
+        self, excluding: Request | None = None
+    ) -> int:
+        """Num blocks in-flight prefills other than `excluding` still need to
+        finish (their reservation)."""
+        reserved = self._parked_reserved_blocks + sum(
+            self._request_remaining_blocks(req)
+            for req in self._inflight_prefills
+            if req is not excluding
         )
+        if excluding is not None:
+            reserved -= self._parked_reservations.get(excluding, 0)
+        return reserved
 
     def _reserve_parked(self, request: Request) -> None:
         """Cache a parked async KV load's reservation. Set when parked and refreshed
