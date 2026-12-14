@@ -21,6 +21,7 @@ import pytest
 import torch
 
 from vllm import SamplingParams
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVLoadRange
 from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
@@ -2295,3 +2296,46 @@ def test_packed_kda_rdma_uses_each_peers_region_offsets(mode):
             for plan in plans
         ]
     assert offsets == [([528], [2096]), ([1056], [4160])]
+
+
+def test_write_range_load_skips_the_blocks_before_the_range():
+    notify = Mock()
+    sched = _FakeScheduler(
+        mode=MoRIIOMode.WRITE,
+        _has_mamba=False,
+        _write_recvs_in_flight={},
+        tp_size=1,
+        _is_kv_master=True,
+        request_id_to_transfer_id={},
+        transfer_id_to_request_id={},
+        send_notify_block=notify,
+    )
+    sched.kv_cache_config.kv_cache_groups = [
+        SimpleNamespace(
+            manager_cls=FullAttentionManager, block_size=16, dcp_sharded=False
+        )
+    ]
+    connector = _FakeConnector(sched)
+    connector.connector_worker = None
+    connector._kv_cache_config = sched.kv_cache_config
+    connector._vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+    )
+    request = _mk_request(
+        list(range(64)),
+        params={
+            "do_remote_prefill": True,
+            "transfer_id": "tx",
+            "remote_host": "127.0.0.2",
+            "remote_notify_port": 7000,
+        },
+    )
+    blocks = KVCacheBlocks(([KVCacheBlock(i) for i in (10, 11, 12, 13)],))
+
+    assert connector.supports_load_range
+    # Another connector loads blocks 0-1, so P writes from block 2.
+    connector.update_state_after_alloc_for_range(request, blocks, KVLoadRange(32, 64))
+    assert notify.call_args.kwargs["num_skip_blocks"] == 2
+
+    sched.mode = MoRIIOMode.READ
+    assert not connector.supports_load_range
