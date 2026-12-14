@@ -398,6 +398,13 @@ class EngineCore:
             scheduler_block_size,
             hash_block_size,
         )
+        if vllm_config.cache_config.enable_prefix_caching and any(
+            group.prefix_cacheable for group in kv_cache_groups
+        ):
+            logger.info(
+                "Local prefix cache hits require at least %d shared prefix tokens.",
+                cache_hit_alignment_tokens,
+            )
         pipeline_stages = get_pipeline_stages(vllm_config, kv_cache_configs)
         # The scheduler's config is a deep copy taken before these are resolved,
         # so set them there too: the KV connector's scheduler side reads the same
