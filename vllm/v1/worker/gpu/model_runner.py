@@ -1924,7 +1924,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 output = self._merge_ec_connector_no_forward(
                     scheduler_output, empty_output
                 )
-                return self.kv_connector.add_kv_checksums(output)
+                return self.kv_connector.wrap_output(output)
 
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)
@@ -1980,7 +1980,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
             output = self._merge_ec_connector_no_forward(scheduler_output, empty_output)
-            return self.kv_connector.add_kv_checksums(output)
+            return self.kv_connector.wrap_output(output)
 
         cudagraph_stats = None
         if not dummy_run:
@@ -2360,7 +2360,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # The first PP rank holds the encoder cache, so pass its EC output on.
             output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
             output = ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
-            return self.kv_connector.add_kv_checksums(output)
+            return self.kv_connector.wrap_output(output)
 
         # Last rank: sample tokens
         assert hidden_states is not None
@@ -2427,7 +2427,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             pending_aux_output=pending_aux_output,
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
-            take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.
@@ -2524,7 +2523,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # The output copy was enqueued before the drafter's KV writes.
             async_output.wait_for_stream(self.main_stream)
 
-        return self.kv_connector.add_kv_checksums(async_output)
+        return self.kv_connector.wrap_output(async_output)
 
     def _get_num_drafted_and_verified(
         self, input_batch: InputBatch
@@ -2566,7 +2565,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.postprocess_num_computed_tokens(input_batch)
             output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
             output = ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
-            return self.kv_connector.add_kv_checksums(output)
+            return self.kv_connector.wrap_output(output)
 
         assert self.pooling_runner is not None
         pooler_output, finished_mask = self.pooling_runner.pool(
@@ -2588,7 +2587,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         self.postprocess_num_computed_tokens(input_batch)
-        return self.kv_connector.add_kv_checksums(async_output)
+        return self.kv_connector.wrap_output(async_output)
 
     def postprocess_num_computed_tokens(self, input_batch: InputBatch) -> None:
         # Update the number of computed tokens.
@@ -2609,6 +2608,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # https://github.com/ROCm/rocm-systems/issues/13018
             CUDAGraphWrapper.clear_all_graphs()
             BreakableCUDAGraphWrapper.clear_all_graphs()
+        self.kv_connector.close()
         if self.aux_output_connector is not None:
             self.aux_output_connector.close()
         set_offloader(None)
