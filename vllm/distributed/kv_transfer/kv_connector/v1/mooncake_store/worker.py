@@ -631,6 +631,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         supports_group_ids: bool = False,
         record_operation: Callable[..., None] | None = None,
         group_participates: Sequence[bool] | None = None,
+        group_piece_specs: Sequence[tuple[int, int]] | None = None,
     ):
         super().__init__(
             store_service.store,
@@ -651,6 +652,11 @@ class KVCacheStoreSendingThread(KVTransferThread):
             list(group_participates)
             if group_participates is not None
             else [True] * len(token_databases)
+        )
+        self.group_piece_specs = (
+            list(group_piece_specs)
+            if group_piece_specs is not None
+            else [(0, 1)] * len(token_databases)
         )
         # req_id -> ids of its store jobs that are still queued or running.
         # Keying by store_job_id, which never repeats for the engine's lifetime,
@@ -877,6 +883,75 @@ class KVCacheStoreSendingThread(KVTransferThread):
             return None
         return results
 
+    def _put_batch(
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+        group_indices: Sequence[int],
+        group_ids: list[str] | None,
+    ) -> list[int]:
+        if not keys:
+            return []
+        if group_ids is not None:
+            assert len(group_ids) == len(keys)
+        original_group_ids = getattr(self.replicate_config, "group_ids", None)
+        results = [0] * len(keys)
+        whole_positions = [
+            index
+            for index, group_index in enumerate(group_indices)
+            if self.group_piece_specs[group_index][1] <= 1
+        ]
+        piece_positions = [
+            index
+            for index, group_index in enumerate(group_indices)
+            if self.group_piece_specs[group_index][1] > 1
+        ]
+        try:
+            if whole_positions:
+                if group_ids is not None:
+                    self.replicate_config.group_ids = [
+                        group_ids[index] for index in whole_positions
+                    ]
+                whole_results = self.store_service.put(
+                    [keys[index] for index in whole_positions],
+                    [addrs[index] for index in whole_positions],
+                    [sizes[index] for index in whole_positions],
+                    self.replicate_config,
+                )
+                for position, result in zip(
+                    whole_positions, whole_results, strict=True
+                ):
+                    results[position] = result
+            if piece_positions:
+                if group_ids is not None:
+                    self.replicate_config.group_ids = [
+                        group_ids[index] for index in piece_positions
+                    ]
+                piece_results = self.store_service.piece_put(
+                    [keys[index] for index in piece_positions],
+                    [addrs[index] for index in piece_positions],
+                    [sizes[index] for index in piece_positions],
+                    [
+                        self.group_piece_specs[group_indices[index]][0]
+                        for index in piece_positions
+                    ],
+                    [
+                        self.group_piece_specs[group_indices[index]][1]
+                        for index in piece_positions
+                    ],
+                    self.replicate_config,
+                    tp_rank=self.tp_rank,
+                )
+                for position, result in zip(
+                    piece_positions, piece_results, strict=True
+                ):
+                    results[position] = result
+            return results
+        finally:
+            if group_ids is not None and piece_positions:
+                self.replicate_config.group_ids = original_group_ids
+
     def _maybe_offload_boundary_states(self, req_meta: ReqMeta) -> bool:
         """Persist this job's boundary puts, deduped against the store.
 
@@ -914,18 +989,16 @@ class KVCacheStoreSendingThread(KVTransferThread):
         keys = [keys[i] for i in missing]
         addrs = [addrs[i] for i in missing]
         sizes = [sizes[i] for i in missing]
+        group_indices = [puts[i][3].group_id for i in missing]
         if group_ids is not None:
             group_ids = [group_ids[i] for i in missing]
         if req_meta.current_event is not None:
             # Fence the CoW block copy enqueued earlier this step.
             req_meta.current_event.synchronize()
-        if group_ids is not None:
-            assert len(group_ids) == len(keys)
-            self.replicate_config.group_ids = group_ids
         batch_bytes = _sum_batch_bytes(sizes)
         put_start = time.perf_counter()
         try:
-            res = self.store_service.put(keys, addrs, sizes, self.replicate_config)
+            res = self._put_batch(keys, addrs, sizes, group_indices, group_ids)
         except Exception as e:
             self._record_operation(
                 "save_put",
@@ -1165,20 +1238,17 @@ class KVCacheStoreSendingThread(KVTransferThread):
             if current_event is not None:
                 current_event.synchronize()
 
-            if group_ids is not None:
-                assert len(group_ids) == len(keys)
-                self.replicate_config.group_ids = group_ids
-
             failed_indices: set[int] = set()
             put_had_exception = False
             batch_bytes = _sum_batch_bytes(sizes)
             put_start = time.perf_counter()
             try:
-                res = self.store_service.put(
+                res = self._put_batch(
                     keys,
                     addrs,
                     sizes,
-                    self.replicate_config,
+                    group_indices,
+                    group_ids,
                 )
             except Exception as e:
                 self._record_operation(
@@ -1329,6 +1399,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         record_operation: Callable[..., None] | None = None,
         group_participates: Sequence[bool] | None = None,
         is_hma_required: bool = False,
+        group_piece_specs: Sequence[tuple[int, int]] | None = None,
     ):
         super().__init__(
             store_service.store,
@@ -1362,6 +1433,11 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         )
         self.coord = coord
         self.store_service = store_service
+        self.group_piece_specs = (
+            list(group_piece_specs)
+            if group_piece_specs is not None
+            else [(0, 1)] * len(token_databases)
+        )
 
     def _add_load_error_block_ids(self, block_ids: list[int]) -> None:
         with self._invalid_block_ids_lock:
@@ -1389,6 +1465,48 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             invalid_block_ids = self._invalid_block_ids.copy()
             self._invalid_block_ids.clear()
         return invalid_block_ids
+
+    def _get_batch(
+        self,
+        batch_keys: list[str],
+        batch_addrs: list[list[int]],
+        batch_sizes: list[list[int]],
+        batch_group_indices: Sequence[int],
+    ) -> list[int]:
+        if not batch_keys:
+            return []
+        results = [0] * len(batch_keys)
+        whole_positions = [
+            index
+            for index, group_index in enumerate(batch_group_indices)
+            if self.group_piece_specs[group_index][1] <= 1
+        ]
+        piece_positions = [
+            index
+            for index, group_index in enumerate(batch_group_indices)
+            if self.group_piece_specs[group_index][1] > 1
+        ]
+        if whole_positions:
+            whole_results = self.store_service.get(
+                [batch_keys[index] for index in whole_positions],
+                [batch_addrs[index] for index in whole_positions],
+                [batch_sizes[index] for index in whole_positions],
+            )
+            for position, result in zip(whole_positions, whole_results, strict=True):
+                results[position] = result
+        if piece_positions:
+            piece_results = self.store_service.piece_get(
+                [batch_keys[index] for index in piece_positions],
+                [batch_addrs[index] for index in piece_positions],
+                [batch_sizes[index] for index in piece_positions],
+                [
+                    self.group_piece_specs[batch_group_indices[index]][0]
+                    for index in piece_positions
+                ],
+            )
+            for position, result in zip(piece_positions, piece_results, strict=True):
+                results[position] = result
+        return results
 
     def _handle_request(self, req_meta: ReqMeta):
         try:
@@ -1431,6 +1549,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         size_list: list[list[int]] = []
         key_list: list[str] = []
         block_id_list: list[int] = []
+        group_id_list: list[int] = []
         for g_idx, db in enumerate(self.token_databases):
             if not self.group_participates[g_idx]:
                 continue
@@ -1454,6 +1573,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     ]
                 for store_shard_id in db.store_layout.local_shard_ids:
                     key_list.append(db.store_layout.key_for(store_shard_id, block_hash))
+                    group_id_list.append(g_idx)
                     chunks.append((start, end))
                     store_shard_ids.append(store_shard_id)
             g_addrs, g_sizes, g_block_ids = db.store_layout.prepare_values(
@@ -1474,6 +1594,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         addr_list_c = _rotate_list(addr_list, rotation)
         size_list_c = _rotate_list(size_list, rotation)
         block_id_list_c = _rotate_list(block_id_list, rotation)
+        group_id_list_c = _rotate_list(group_id_list, rotation)
 
         load_batches = [
             (
@@ -1481,6 +1602,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 addr_list_c,
                 size_list_c,
                 block_id_list_c,
+                group_id_list_c,
             )
         ]
         if self.usable_disk_offload_buffer_budget_bytes is not None:
@@ -1521,12 +1643,16 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     batch_block_ids = block_id_list_c[
                         block_id_offset:next_block_id_offset
                     ]
+                    batch_group_ids = group_id_list_c[
+                        block_id_offset:next_block_id_offset
+                    ]
                     load_batches.append(
                         (
                             batch_keys,
                             batch_addrs,
                             batch_sizes,
                             batch_block_ids,
+                            batch_group_ids,
                         )
                     )
                     block_id_offset = next_block_id_offset
@@ -1541,6 +1667,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 batch_addrs,
                 batch_sizes,
                 batch_block_ids,
+                batch_group_ids,
             ) in load_batches:
                 current_batch_keys = batch_keys
                 batch_bytes = _sum_batch_bytes(batch_sizes)
@@ -1549,7 +1676,9 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     tiers_by_key = _get_replica_tiers_by_key(self.store, batch_keys)
                 # Reset so the recorded RPC duration excludes tier lookup.
                 load_get_start = time.perf_counter()
-                res = self.store_service.get(batch_keys, batch_addrs, batch_sizes)
+                res = self._get_batch(
+                    batch_keys, batch_addrs, batch_sizes, batch_group_ids
+                )
                 if tiers_by_key is not None:
                     _log_mooncake_load_tier_summary(
                         req_id, batch_keys, res, tiers_by_key
@@ -1621,8 +1750,10 @@ def _reused_transfer_engine() -> SharedMooncakeTransferEngine:
 class MooncakeStoreWorker:
     """Worker-side component for MooncakeStoreConnector."""
 
-    # Bare workers built with __new__ in tests read this default.
+    # Bare workers built with __new__ in tests read these defaults.
     _reuse_pd_transfer_engine: bool = False
+    enable_piece_put: bool = False
+    _group_piece_specs: tuple[tuple[int, int], ...] = ()
 
     @staticmethod
     def _create_mem_pool(
@@ -1705,6 +1836,9 @@ class MooncakeStoreWorker:
             self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
         )
         self.load_async = extra_config.get("load_async", True)
+        self.enable_piece_put = (
+            str(extra_config.get("enable_piece_put", "False")).strip().lower() == "true"
+        )
         # Mirrors MooncakeStoreConnector._capacity_only.
         self._capacity_only = (
             self.kv_role == "kv_consumer"
@@ -1748,6 +1882,8 @@ class MooncakeStoreWorker:
 
         self.store = MooncakeDistributedStore()
         self.store_service = MooncakeStoreService(self.store)
+        if not self._capacity_only and self.enable_piece_put:
+            self._validate_piece_put_support(store_config)
         setup_mooncake_store(
             self.store, store_config, local_hostname, engine=shared_engine
         )
@@ -1859,6 +1995,14 @@ class MooncakeStoreWorker:
         self.store_tp_size, rank_local_format, store_group_plans = (
             self._select_store_layout(extra_config)
         )
+        self._group_piece_specs: tuple[tuple[int, int], ...] = (
+            self._compute_group_piece_specs()
+        )
+        if self.enable_piece_put:
+            logger.info(
+                "Mooncake PiecePut enabled: group_piece_specs=%s",
+                self._group_piece_specs,
+            )
         num_layers = model_config.get_total_num_hidden_layers()
         stages = [
             get_pp_indices(num_layers, rank, self.pp_size)
@@ -1902,6 +2046,58 @@ class MooncakeStoreWorker:
                 self._lookup_key_prefixes,
                 self._record_kv_connector_operation,
             )
+
+    def _validate_piece_put_support(self, store_config: MooncakeStoreConfig) -> None:
+        if store_config.enable_offload:
+            raise ValueError(
+                "Mooncake enable_piece_put is not supported with enable_offload "
+                "(disk replica mode)."
+            )
+        has_range_get = callable(getattr(self.store, "get_into_ranges", None)) or (
+            callable(getattr(self.store, "prepare_get_into_ranges_snapshot", None))
+            and callable(getattr(self.store, "get_into_ranges_from_snapshot", None))
+        )
+        has_batch_piece_put = callable(getattr(self.store, "batch_piece_put", None))
+        if not has_batch_piece_put or not has_range_get:
+            raise RuntimeError(
+                "Mooncake enable_piece_put requires batch_piece_put and "
+                "get_into_ranges or the snapshot range-get APIs from a Mooncake "
+                "version with PiecePut support."
+            )
+        try:
+            from mooncake.store import PieceTarget, PutItem  # noqa: F401
+        except ImportError as e:
+            raise RuntimeError(
+                "Mooncake enable_piece_put requires PieceTarget and PutItem from "
+                "a Mooncake version with PiecePut support."
+            ) from e
+
+    def _compute_group_piece_specs(self) -> tuple[tuple[int, int], ...]:
+        if self.enable_piece_put and self.store_tp_size is not None:
+            raise ValueError(
+                "Mooncake enable_piece_put is not yet supported with store_tp_size "
+                "or enable_store_tp_lcm."
+            )
+        group_count = len(self._kv_cache_groups)
+        if not self.enable_piece_put:
+            return tuple((0, 1) for _ in range(group_count))
+        specs: list[tuple[int, int]] = []
+        for group_index in range(group_count):
+            if self.dcp_size > 1:
+                spec = (self.tp_rank, self.tp_size) if self.tp_size > 1 else (0, 1)
+            else:
+                factor = self._group_tp_replication_factors[group_index]
+                if self.tp_size % factor == 0:
+                    num_pieces = self.tp_size // factor
+                    spec = (
+                        (self.tp_rank // factor, num_pieces)
+                        if num_pieces > 1
+                        else (0, 1)
+                    )
+                else:
+                    spec = (0, 1)
+            specs.append(spec)
+        return tuple(specs)
 
     def _select_store_layout(
         self, extra_config: dict[str, Any]
@@ -2108,13 +2304,32 @@ class MooncakeStoreWorker:
             )
             plan = plans[group_idx] if plans is not None else None
             if plan is None:
-                group_metadata = dataclasses.replace(
-                    metadata,
-                    group_id=group_idx,
-                    tp_rank=(
-                        self.tp_rank // self._group_tp_replication_factors[group_idx]
-                    ),
+                num_pieces = (
+                    self._group_piece_specs[group_idx][1]
+                    if group_idx < len(self._group_piece_specs)
+                    else 1
                 )
+                if num_pieces > 1:
+                    factor = self._group_tp_replication_factors[group_idx]
+                    group_metadata = dataclasses.replace(
+                        metadata,
+                        group_id=group_idx,
+                        tp_rank=0,
+                        dcp_rank=0,
+                        store_namespace=(
+                            f"{metadata.store_namespace}@pieceput:tp{self.tp_size}"
+                            f"_dcp{self.dcp_size}_f{factor}"
+                        ),
+                    )
+                else:
+                    group_metadata = dataclasses.replace(
+                        metadata,
+                        group_id=group_idx,
+                        tp_rank=(
+                            self.tp_rank
+                            // self._group_tp_replication_factors[group_idx]
+                        ),
+                    )
                 range_objects = _group_range_objects(
                     group_metadata,
                     group,
@@ -2287,7 +2502,11 @@ class MooncakeStoreWorker:
         )
 
     def _init_lookup_key_prefixes(self) -> None:
-        def rank_namespaces(factor: int) -> tuple[tuple[int, int, int], ...]:
+        def rank_namespaces(
+            factor: int, num_pieces: int
+        ) -> tuple[tuple[int, int, int], ...]:
+            if num_pieces > 1:
+                return tuple((0, pcp_rank, 0) for pcp_rank in range(self.pcp_size))
             if self.dcp_size > 1:
                 # DCP is a TP subdivision: dcp_rank == tp_rank % dcp_size.
                 return tuple(
@@ -2301,9 +2520,13 @@ class MooncakeStoreWorker:
                 for shard_rank in range(self.tp_size // factor)
             )
 
+        piece_specs = getattr(self, "_group_piece_specs", ())
         self._lookup_key_prefixes = tuple(
             db.store_layout.lookup_key_prefixes(
-                rank_namespaces(self._group_tp_replication_factors[g_idx])
+                rank_namespaces(
+                    self._group_tp_replication_factors[g_idx],
+                    piece_specs[g_idx][1] if g_idx < len(piece_specs) else 1,
+                )
             )
             for g_idx, db in enumerate(self.token_dbs)
         )
@@ -2341,6 +2564,7 @@ class MooncakeStoreWorker:
         assert self.store is not None
         # Address of each registered region -> whether it is host memory.
         regions: dict[int, bool] = {}
+        piece_regions: dict[int, int] = {}
         for group, db in zip(self._kv_cache_groups, self.token_dbs, strict=True):
             layer_names = group.layer_names
             group_tensors = [kv_caches[name] for name in layer_names]
@@ -2350,6 +2574,8 @@ class MooncakeStoreWorker:
                 if addr in regions:
                     continue
                 regions[addr] = group.host_resident
+                if self.enable_piece_put:
+                    piece_regions[addr] = length
                 if not register_kv:
                     continue
                 if (ret := self.store.register_buffer(addr, length)) != 0:
@@ -2363,6 +2589,8 @@ class MooncakeStoreWorker:
             db.store_layout.register_kv_caches(
                 group_tensors, num_blocks, layer_names=layer_names
             )
+        if self.enable_piece_put:
+            self.store_service.set_registered_regions(piece_regions)
         logger.info(
             "Registered KV caches: num_groups=%d, num_regions=%d (host=%d)",
             len(self.token_dbs),
@@ -2390,6 +2618,7 @@ class MooncakeStoreWorker:
                 group_participates=[
                     group.prefix_cacheable for group in self._kv_cache_groups
                 ],
+                group_piece_specs=self._group_piece_specs or None,
             )
             self.kv_send_thread.start()
 
@@ -2410,6 +2639,7 @@ class MooncakeStoreWorker:
                     group.prefix_cacheable for group in self._kv_cache_groups
                 ],
                 is_hma_required=self._is_hma_required,
+                group_piece_specs=self._group_piece_specs or None,
             )
             recv_thread.name = f"KVCacheStoreRecvingThread-{i}"
             recv_thread.start()
