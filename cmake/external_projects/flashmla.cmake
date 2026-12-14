@@ -18,8 +18,8 @@ if(FLASH_MLA_SRC_DIR)
 else()
   FetchContent_Declare(
         flashmla
-        GIT_REPOSITORY https://github.com/vllm-project/FlashMLA
-        GIT_TAG b18ed7442d7da2fdc38eac11436e28acc04cb1e6
+        GIT_REPOSITORY https://github.com/luoyuctl/FlashMLA
+        GIT_TAG 6a36bb6e4d0aca1e6628c0b2516eb8c2f6fb3607
         GIT_PROGRESS TRUE
         CONFIGURE_COMMAND ""
         BUILD_COMMAND ""
