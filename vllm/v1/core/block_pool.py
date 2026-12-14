@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
 from collections.abc import Callable, Iterable, Sequence
+from operator import attrgetter
 from typing import Any
 
 from vllm.distributed.kv_events import (
@@ -33,6 +34,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+_GET_BLOCK_ID = attrgetter("block_id")
 
 
 class BlockHashToBlockMap:
@@ -175,6 +177,16 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+        self._ascending_allocation: bool = False
+
+    def enable_ascending_allocation(self) -> None:
+        """Sort multi-block `get_new_blocks` results by ascending `block_id`.
+
+        Applied after popping and running reuse/eviction bookkeeping, so each
+        allocation keeps the same victims, watcher order, and KV events while
+        aligning recycled blocks with ascending peer blocks for P/D coalescing.
+        """
+        self._ascending_allocation = True
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -740,6 +752,8 @@ class BlockPool:
                 block.ref_cnt = 1
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
+        if self._ascending_allocation and len(ret) > 1:
+            ret.sort(key=_GET_BLOCK_ID)
         return ret
 
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:

@@ -7894,3 +7894,84 @@ def test_mamba_sync_external_hit_fits_its_prediction(
     # The prediction is exact: everything reserved was taken.
     assert pool.get_num_free_blocks() == 0
     pool.free_blocks(filler)
+
+
+def test_block_pool_ascending_allocation_isolation():
+    """Opt-in ascending allocation affects only enabled pools and is idempotent."""
+    asc_pool = BlockPool(num_gpu_blocks=10, enable_caching=False, hash_block_size=16)
+    default_pool = BlockPool(
+        num_gpu_blocks=10, enable_caching=False, hash_block_size=16
+    )
+    asc_pool.enable_ascending_allocation()
+    asc_pool.enable_ascending_allocation()
+
+    asc_first = asc_pool.get_new_blocks(8)
+    default_first = default_pool.get_new_blocks(8)
+    expected_asc = [b.block_id for b in asc_first]
+    expected_default_lifo = [b.block_id for b in reversed(default_first)]
+
+    # SingleTypeKVCacheManager.free() releases blocks in reverse order.
+    asc_pool.free_blocks(reversed(asc_first))
+    default_pool.free_blocks(reversed(default_first))
+
+    assert [b.block_id for b in asc_pool.get_new_blocks(8)] == expected_asc
+    assert [b.block_id for b in default_pool.get_new_blocks(8)] == expected_default_lifo
+
+
+def test_block_pool_ascending_allocation_preserves_eviction_watchers_and_events():
+    """Ascending allocation keeps victim selection, reuse watchers, and KV events."""
+    block_size = 4
+    req_a = make_request("a", list(range(16)), block_size, sha256)
+    req_b = make_request("b", list(range(100, 112)), block_size, sha256)
+
+    def run_workload(
+        ascending: bool,
+    ) -> tuple[list[int], list[bool], list[int], list[int], list[Any]]:
+        pool = BlockPool(
+            num_gpu_blocks=8,
+            enable_caching=True,
+            hash_block_size=block_size,
+            enable_kv_cache_events=True,
+        )
+        if ascending:
+            pool.enable_ascending_allocation()
+        reused_watched: list[int] = []
+        blocks_a = pool.get_new_blocks(4)
+        pool.cache_full_blocks(req_a, blocks_a, 0, 4, block_size, kv_cache_group_id=0)
+        blocks_b = pool.get_new_blocks(3)
+        pool.cache_full_blocks(req_b, blocks_b, 0, 3, block_size, kv_cache_group_id=0)
+        pool.take_events()
+
+        pool.free_blocks(reversed(blocks_a))
+        pool.unpin_blocks(
+            reversed(blocks_b), lambda blk: reused_watched.append(blk.block_id)
+        )
+
+        partial = pool.get_new_blocks(2)
+        all_hashes = (*req_a.block_hashes, *req_b.block_hashes)
+        cached_after_partial = [
+            pool.get_cached_block(h, kv_cache_group_ids=[0]) is not None
+            for h in all_hashes
+        ]
+        rest = pool.get_new_blocks(5)
+        eviction_events = pool.take_events()
+        return (
+            [b.block_id for b in partial],
+            cached_after_partial,
+            [b.block_id for b in rest],
+            reused_watched,
+            eviction_events,
+        )
+
+    a_partial, a_hits, a_rest, a_watched, a_events = run_workload(ascending=True)
+    d_partial, d_hits, d_rest, d_watched, d_events = run_workload(ascending=False)
+
+    # Same LRU suffix victims {3, 4} evicted while prefix blocks 1, 2 remain cached.
+    assert a_partial == [3, 4]
+    assert d_partial == [4, 3]
+    assert a_hits == d_hits == [True, True, False, False, True, True, True]
+
+    assert a_rest == sorted(d_rest)
+    assert a_rest != d_rest
+    assert a_watched == d_watched == [7, 6, 5]
+    assert a_events == d_events and a_events
