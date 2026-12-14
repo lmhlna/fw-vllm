@@ -1205,6 +1205,7 @@ class RoutedExperts(PluggableLayer):
         num_experts: int,
         num_redundant_experts: int = 0,
         routed_experts_prefix: str = "routed_experts",
+        include_fused: bool = False,
     ) -> list[tuple[str, str, int, str]]:
         """Build the expert mapping, detecting the LoRA `base_layer.` prefix by
         scanning `model`'s parameters.
@@ -1226,6 +1227,7 @@ class RoutedExperts(PluggableLayer):
             routed_experts_prefix,
             lora_base_layer_prefix=prefix,
             lora_base_layer_prefix_on_param_name=prefix,
+            include_fused=include_fused,
         )
 
         # All MoE layers of a model share the same FSE and quantization setup.
