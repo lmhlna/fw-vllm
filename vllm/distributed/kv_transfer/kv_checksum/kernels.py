@@ -7,19 +7,16 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
-# Pieces one program sums.
-_CHUNK = 16 * 1024
-
 
 # One variant per layout; the output may have any number of columns.
 @triton.jit(do_not_specialize=["out_stride"])
 def _layers_checksum_kernel(
     pieces_ptr,  # int [num_blocks, kernel_blocks, heads, tokens, pieces]
     stride_block,
-    stride_kernel_block,
-    stride_head,
-    stride_token,
-    stride_piece,
+    stride_kernel_block: tl.constexpr,
+    stride_head: tl.constexpr,
+    stride_token: tl.constexpr,
+    stride_piece: tl.constexpr,
     layers_ptr,  # int64 [num_layers, 3]: base address, first slice, column
     block_ids_ptr,  # int64 [num_rows]
     first_tokens_ptr,  # int64 [num_rows]
@@ -31,14 +28,17 @@ def _layers_checksum_kernel(
     tokens: tl.constexpr,
     num_pieces: tl.constexpr,
     PIECE_BITS: tl.constexpr,
-    CHUNK: tl.constexpr,
+    TILES_PER_HEAD: tl.constexpr,
     BLOCK: tl.constexpr,
     SINGLE_LAYER: tl.constexpr,
     ALIGNED: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    chunk = tl.program_id(1)
-    layer = tl.program_id(2)
+    # Each tile belongs to one head, so its weight applies after reduction.
+    tile = tl.program_id(0)
+    layer = tl.program_id(1)
+    head = tile // TILES_PER_HEAD % heads
+    kernel_block = tile // (TILES_PER_HEAD * heads) % kernel_blocks
+    row = tile // (TILES_PER_HEAD * heads * kernel_blocks)
     if SINGLE_LAYER:
         # The cache's own pointer, whose alignment Triton knows: up to a third
         # faster than one loaded from the table.
@@ -54,44 +54,33 @@ def _layers_checksum_kernel(
     block_id = tl.load(block_ids_ptr + row)
     first_token = tl.load(first_tokens_ptr + row).to(tl.uint64)
     valid_tokens = tl.load(valid_tokens_ptr + row)
-    block_ptr = layer_ptr + block_id * stride_block
-    slice_size = tokens * num_pieces
-    num_pieces_in_block = kernel_blocks * heads * slice_size
-    # uint64 arithmetic wraps around: mod 2**64.
-    acc = tl.zeros((BLOCK,), dtype=tl.uint64)
-    chunk_start = chunk * CHUNK
-    chunk_end = tl.minimum(chunk_start + CHUNK, num_pieces_in_block)
-    for start in range(chunk_start, chunk_end, BLOCK):
-        # One flat index over [kernel_block, head, token, piece].
-        offsets = start + tl.arange(0, BLOCK)
-        piece = offsets % num_pieces
-        token = offsets // num_pieces % tokens
-        head = offsets // slice_size % heads
-        kernel_block = offsets // (heads * slice_size)
-        token_index = kernel_block * tokens + token
-        mask = (offsets < chunk_end) & (token_index < valid_tokens)
-        x = tl.load(
-            block_ptr
-            + kernel_block.to(tl.int64) * stride_kernel_block
-            + head.to(tl.int64) * stride_head
-            + token.to(tl.int64) * stride_token
-            + piece.to(tl.int64) * stride_piece,
-            mask=mask,
-            other=0,
-        )
-        slice_weight = 2 * (first_slice + head.to(tl.uint64)) + 1
-        position = (first_token + token_index.to(tl.uint64)) * num_pieces + piece.to(
-            tl.uint64
-        )
-        # Pieces narrower than 64 bits count as unsigned.
-        x = x.to(tl.int64)
-        if PIECE_BITS < 64:
-            x = x & ((1 << PIECE_BITS) - 1)
-        x = x.to(tl.uint64, bitcast=True)
-        acc += x * (slice_weight * (2 * position + 1))
-    # Chunks and layers add up in any order: integer addition is exact.
+    offsets = tile % TILES_PER_HEAD * BLOCK + tl.arange(0, BLOCK)
+    token = offsets // num_pieces
+    piece = offsets % num_pieces
+    start = kernel_block * tokens
+    x = tl.load(
+        layer_ptr
+        + block_id * stride_block
+        + kernel_block.to(tl.int64) * stride_kernel_block
+        + head.to(tl.int64) * stride_head
+        + token.to(tl.int64) * stride_token
+        + piece.to(tl.int64) * stride_piece,
+        mask=(token < tokens) & (start + token < valid_tokens),
+        other=0,
+    )
+    # Pieces narrower than 64 bits count as unsigned.
+    x = x.to(tl.int64)
+    if PIECE_BITS < 64:
+        x = x & ((1 << PIECE_BITS) - 1)
+    x = x.to(tl.uint64, bitcast=True)
+    position = (first_token + start.to(tl.uint64)) * num_pieces + offsets.to(tl.uint64)
+    slice_weight = 2 * (first_slice + head.to(tl.uint64)) + 1
+    total = tl.sum(x * (2 * position + 1)) * slice_weight
+    # Tiles and layers add up in any order modulo 2**64.
     tl.atomic_add(
-        out_ptr + row * out_stride + column, tl.sum(acc).to(tl.int64, bitcast=True)
+        out_ptr + row * out_stride + column,
+        total.to(tl.int64, bitcast=True),
+        sem="relaxed",
     )
 
 
@@ -123,8 +112,9 @@ def layers_checksum(
 
     """
     _, kernel_blocks, heads, tokens, num_pieces = pieces.shape
-    num_pieces_in_block = kernel_blocks * heads * tokens * num_pieces
-    grid = (block_ids.shape[0], triton.cdiv(num_pieces_in_block, _CHUNK), len(layers))
+    block = min(triton.next_power_of_2(tokens * num_pieces), 1024)
+    tiles_per_head = triton.cdiv(tokens * num_pieces, block)
+    grid = (block_ids.shape[0] * kernel_blocks * heads * tiles_per_head, len(layers))
     _layers_checksum_kernel[grid](
         pieces,
         *pieces.stride(),
@@ -139,8 +129,8 @@ def layers_checksum(
         tokens,
         num_pieces,
         PIECE_BITS=8 * pieces.element_size(),
-        CHUNK=_CHUNK,
-        BLOCK=min(triton.next_power_of_2(num_pieces_in_block), 1024),
+        TILES_PER_HEAD=tiles_per_head,
+        BLOCK=block,
         SINGLE_LAYER=len(layers) == 1,
         ALIGNED=aligned,
     )

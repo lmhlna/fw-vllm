@@ -61,17 +61,15 @@ def test_triton_kernel_matches_definition(token_major, kernel_split):
     np.testing.assert_array_equal(group.values[:, 0], _reference(layers))
 
 
-def test_triton_kernel_tiles_large_single_head_blocks():
-    """One head of 32 tokens x 36 pieces is more than one 1024-piece tile and
-    not a power of two (as MLA-like caches are), so the kernel's tiling and
-    tail mask matter."""
-    head_size, block_size = 72, 32  # K + V of 72 bf16 = 288 bytes = 36 pieces.
-    logical = _logical_kv(heads=1, tokens=block_size, cell_bytes=4 * head_size)
-    caches = {_name(0): _cache(logical)}
-    spec = _spec(1, block_size=block_size, head_size=head_size)
-    worker = _worker(_config(_group(spec)), caches, uniform_kv_heads=1)
-    # 40 tokens: the second block is partial, the third empty.
-    blocks = KVChecksumBlocks(num_tokens=40, groups={0: (0, [3, 1, 4])})
+@pytest.mark.parametrize("heads,kernel_split", [(1, 1), (3, 2)])
+def test_triton_kernel_masks_the_last_tile_of_each_head(heads, kernel_split):
+    """Each head in a kernel block spans 1024 pieces plus a 128-piece tail."""
+    head_size, block_size = 72, 32 * kernel_split  # 36 pieces per token.
+    logical = _logical_kv(heads=heads, tokens=block_size, cell_bytes=4 * head_size)
+    caches = {_name(0): _cache(logical, kernel_split=kernel_split)}
+    spec = _spec(heads, block_size=block_size, head_size=head_size)
+    worker = _worker(_config(_group(spec)), caches, uniform_kv_heads=heads)
+    blocks = KVChecksumBlocks(num_tokens=block_size + 8, groups={0: (0, [3, 1, 4])})
     [group] = _send(worker, blocks).values()
     np.testing.assert_array_equal(group.values[:, 0], _reference({0: logical}, blocks))
 
