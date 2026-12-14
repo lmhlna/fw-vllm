@@ -90,7 +90,6 @@ async def test_basic(client: OpenAI, model_name: str):
     assert response.incomplete_details is None
 
 
-@pytest.mark.skip_rust_frontend("rejects enable_response_messages")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 async def test_enable_response_messages(client: OpenAI, model_name: str):
